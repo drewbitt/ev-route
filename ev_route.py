@@ -73,6 +73,7 @@ R2 = {
     "hw_mi": 260.0,
     "hw_mph": 75.0,
     "hw_mpge": 96.0,
+    "avg_kw": 152.0,
     "label": "Rivian R2 Performance, 21\" all-season",
 }
 
@@ -91,27 +92,27 @@ VEHICLES = {
     "r2": R2,
     "model-y": {
         "usable_kwh": 74.0, "range_mi": 357.0, "billed_kwh_per_100mi": 25.1,
-        "peak_kw": 250.0, "hw_mi": 270.0, "hw_mph": 75.0, "hw_mpge": 117.0,
+        "peak_kw": 250.0, "hw_mi": 270.0, "hw_mph": 75.0, "hw_mpge": 117.0, "avg_kw": 128.0,
         "label": "Tesla Model Y Premium RWD (Long Range)",
     },
     "ioniq-5": {
         "usable_kwh": 80.0, "range_mi": 318.0, "billed_kwh_per_100mi": 26.5,
-        "peak_kw": 263.0, "hw_mi": 260.0, "hw_mph": 75.0, "hw_mpge": 110.0,
+        "peak_kw": 263.0, "hw_mi": 260.0, "hw_mph": 75.0, "hw_mpge": 110.0, "avg_kw": 207.0,
         "label": "Hyundai Ioniq 5 RWD, 84 kWh",
     },
     "ev6": {
         "usable_kwh": 84.0, "range_mi": 319.0, "billed_kwh_per_100mi": 25.4,
-        "peak_kw": 260.0, "hw_mi": 236.0, "hw_mph": 75.0, "hw_mpge": 101.0,
+        "peak_kw": 260.0, "hw_mi": 236.0, "hw_mph": 75.0, "hw_mpge": 101.0, "avg_kw": 218.0,
         "label": "Kia EV6 Long Range RWD",
     },
     "mach-e": {
         "usable_kwh": 91.0, "range_mi": 320.0, "billed_kwh_per_100mi": 28.0,
-        "peak_kw": 150.0, "hw_mi": 265.0, "hw_mph": 70.0, "hw_mpge": 100.0,
+        "peak_kw": 150.0, "hw_mi": 265.0, "hw_mph": 70.0, "hw_mpge": 100.0, "avg_kw": 112.0,
         "label": "Ford Mustang Mach-E Extended Range RWD",
     },
     "equinox": {
         "usable_kwh": 85.0, "range_mi": 319.0, "billed_kwh_per_100mi": 27.9,
-        "peak_kw": 150.0, "hw_mi": 262.0, "hw_mph": 70.0, "hw_mpge": 101.0,
+        "peak_kw": 150.0, "hw_mi": 262.0, "hw_mph": 70.0, "hw_mpge": 101.0, "avg_kw": 104.0,
         "label": "Chevrolet Equinox EV FWD",
     },
 }
@@ -124,6 +125,7 @@ VEHICLES = {
 #   B  solved so the curve passes through the MEASURED 75 mph range (260 mi,
 #      Car and Driver). That is the number that matters on a road trip: 330 EPA
 #      but 260 at 75 - the R2 is a tall box (Cd ~0.29, big frontal area).
+DEFAULT_MAX_SOC = 80.0
 EPA_HWY_MPGE = 96.0
 CHARGING_LOSS = 1.2
 EPA_REF_MPH = 48.0
@@ -971,9 +973,12 @@ _NETBRAND = (
 
 
 def charge_minutes(soc_from, soc_to, usable, kw, avg_kw):
-    """Minutes to charge soc_from -> soc_to, taper-aware: ~85% of peak below
-    80%, ~40% of that above 80%. The single source of truth for both the DP
-    edge cost and the post-pass polish (they drifted apart once)."""
+    """Minutes to charge soc_from -> soc_to, taper-aware.
+
+    avg_kw is the MEASURED average power from 10-80% (the preset carries it),
+    so the taper below 80% is already baked in. Above 80% the pack tapers to
+    ~40% of that average. The single source of truth for both the DP edge cost
+    and the post-pass polish (they drifted apart once)."""
     eff = max(min(kw, avg_kw), 20)
     lo = max(0.0, min(soc_to, 80) - soc_from)
     hi = max(0.0, soc_to - max(soc_from, 80))
@@ -1271,11 +1276,11 @@ def solve_plan(
     min_kw=50.0,
     reserve_pct=10.0,
     arrive_pct=15.0,
-    max_soc=80.0,
+    max_soc=DEFAULT_MAX_SOC,
     usable=None,
     range_mi=None,
     veh=None,
-    avg_kw=110.0,
+    avg_kw=None,
     highway_factor=1.0,
     vot=25.0,
     stop_overhead=4.0,
@@ -1299,6 +1304,8 @@ def solve_plan(
     veh = veh or R2
     if usable is None:
         usable = veh["usable_kwh"]
+    if avg_kw is None:
+        avg_kw = veh.get("avg_kw", 110.0)
     cache = cache or load_geo()
     _geom, total_mi, cands = _route_ctx(
         src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=via
@@ -1406,7 +1413,7 @@ def solve_plan(
             d_mi = nodes[j]["mile"] - node["mile"]
             if d_mi > reach_mi + 1e-9:
                 break
-            if d_mi <= 0:
+            if d_mi <= 0 and j != DEST:
                 continue
             sj = s - d_mi * pct_per_mile
             if sj < 0:
@@ -1420,9 +1427,11 @@ def solve_plan(
                 prev[key] = (i, s, "drive", 0.0, 0.0, 0.0, 0.0)
                 heapq.heappush(pq, (cost, j, bj))
 
-    if best_goal is None and max_soc < 95:
-        # charging-desert fix (WattWay): if the 80% ceiling makes the trip
-        # impossible, try again charging to 95%. Better than giving up.
+    if best_goal is None and max_soc == DEFAULT_MAX_SOC:
+        # charging-desert fix (WattWay): if the DEFAULT 80% ceiling makes the
+        # trip impossible, try again charging to 95%. Only when the ceiling is
+        # the default - an explicit --max-soc 50 is the user's constraint, not
+        # something to silently override.
         r2 = solve_plan(
             src,
             dst,
@@ -1437,6 +1446,7 @@ def solve_plan(
             max_soc=95.0,
             usable=usable,
             range_mi=range_mi,
+            veh=veh,
             avg_kw=avg_kw,
             highway_factor=highway_factor,
             vot=vot,
@@ -1506,6 +1516,7 @@ def solve_plan(
         target = need_after + (nxt_mile - node["mile"]) * pct_per_mile
         target = min(max_soc, max(real_soc, target))
         pi, psoc, ni, nsoc, action, c, cmin, kwh, ecost = path[ci]
+        psoc = round(real_soc)  # the DP bucket is stale after the recompute
         kwh = (target - real_soc) * usable / 100.0
         billed = kwh / 0.90
         kw = min((node["st"].get("max_kw") or 60), veh["peak_kw"])
@@ -2380,11 +2391,11 @@ def main():
     p.add_argument("--soc", type=float, default=90)
     p.add_argument("--reserve-pct", type=float, default=10)
     p.add_argument("--arrive-pct", type=float, default=15)
-    p.add_argument("--max-soc", type=float, default=80)
+    p.add_argument("--max-soc", type=float, default=DEFAULT_MAX_SOC)
     p.add_argument("--vehicle", default=None, help="preset: r2, model-y, ioniq-5, ev6, mach-e, equinox")
     p.add_argument("--usable", type=float, default=None)
     p.add_argument("--range-mi", type=float, default=None, help="calibrate consumption to this range (default: the speed curve)")
-    p.add_argument("--avg-kw", type=float, default=110)
+    p.add_argument("--avg-kw", type=float, default=None, help="average DC power (default: the vehicle preset)")
     p.add_argument("--min-stop-kwh", type=float, default=5, help="drop stops smaller than this (bucket-floor artifacts)")
     p.add_argument("--vot", type=float, default=25, help="value of time, $/hour, used to weigh charge time against cost")
     p.add_argument("--stop-overhead", type=float, default=4, help="fixed minutes per stop (pull in, plug in, authenticate)")
@@ -2422,11 +2433,11 @@ def main():
     p.add_argument("--min-kw", type=float, default=50)
     p.add_argument("--reserve-pct", type=float, default=10)
     p.add_argument("--arrive-pct", type=float, default=15)
-    p.add_argument("--max-soc", type=float, default=80)
+    p.add_argument("--max-soc", type=float, default=DEFAULT_MAX_SOC)
     p.add_argument("--vehicle", default=None, help="preset: r2, model-y, ioniq-5, ev6, mach-e, equinox")
     p.add_argument("--usable", type=float, default=None)
     p.add_argument("--range-mi", type=float, default=None, help="calibrate consumption to this range (default: the speed curve)")
-    p.add_argument("--avg-kw", type=float, default=110)
+    p.add_argument("--avg-kw", type=float, default=None, help="average DC power (default: the vehicle preset)")
     p.add_argument("--vot", type=float, default=25)
     p.add_argument("--stop-overhead", type=float, default=4, help="fixed minutes per stop")
     p.add_argument("--min-stop-kwh", type=float, default=5, help="drop stops smaller than this")
@@ -2452,11 +2463,11 @@ def main():
     p.add_argument("--min-kw", type=float, default=50)
     p.add_argument("--reserve-pct", type=float, default=10)
     p.add_argument("--arrive-pct", type=float, default=15)
-    p.add_argument("--max-soc", type=float, default=80)
+    p.add_argument("--max-soc", type=float, default=DEFAULT_MAX_SOC)
     p.add_argument("--vehicle", default=None, help="preset: r2, model-y, ioniq-5, ev6, mach-e, equinox")
     p.add_argument("--usable", type=float, default=None)
     p.add_argument("--range-mi", type=float, default=None, help="calibrate consumption to this range (default: the speed curve)")
-    p.add_argument("--avg-kw", type=float, default=110)
+    p.add_argument("--avg-kw", type=float, default=None, help="average DC power (default: the vehicle preset)")
     p.add_argument("--vot", type=float, default=25)
     p.add_argument("--stop-overhead", type=float, default=4)
     p.add_argument("--min-stop-kwh", type=float, default=5)
@@ -2483,11 +2494,11 @@ def main():
     p.add_argument("--min-kw", type=float, default=50)
     p.add_argument("--reserve-pct", type=float, default=10)
     p.add_argument("--arrive-pct", type=float, default=15)
-    p.add_argument("--max-soc", type=float, default=80)
+    p.add_argument("--max-soc", type=float, default=DEFAULT_MAX_SOC)
     p.add_argument("--vehicle", default=None, help="preset: r2, model-y, ioniq-5, ev6, mach-e, equinox")
     p.add_argument("--usable", type=float, default=None)
     p.add_argument("--range-mi", type=float, default=None, help="calibrate consumption to this range (default: the speed curve)")
-    p.add_argument("--avg-kw", type=float, default=110)
+    p.add_argument("--avg-kw", type=float, default=None, help="average DC power (default: the vehicle preset)")
     p.add_argument("--vot", type=float, default=25)
     p.add_argument("--stop-overhead", type=float, default=4)
     p.add_argument("--min-stop-kwh", type=float, default=5)

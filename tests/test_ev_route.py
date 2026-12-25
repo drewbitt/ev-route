@@ -550,7 +550,7 @@ class TestSolvePlan(Base):
         self.assertTrue(r["feasible"])
         stop = r["stops"][0]
         self.assertGreater(stop["soc_out"], 80)
-        expect = E.charge_minutes(stop["soc_in"], stop["soc_out"], 87.9, 250, 110)
+        expect = E.charge_minutes(stop["soc_in"], stop["soc_out"], 87.9, 250, E.R2["avg_kw"])
         self.assertAlmostEqual(stop["charge_min"], round(expect, 0), delta=1.0)
 
     def test_stop_overhead_enters_the_objective(self):
@@ -884,6 +884,41 @@ class TestVehiclePresets(Base):
         # Car and Driver's 75-mph test, not the EPA number
         self.assertEqual(E.R2["hw_mi"], 260.0)
         self.assertEqual(E.R2["hw_mph"], 75.0)
+
+class TestLogicFixes(Base):
+    """Regressions from the logic review pass."""
+
+    def test_max_soc_retry_only_applies_to_the_default_ceiling(self):
+        # an explicit --max-soc 50 must NOT silently relax to 95
+        E._route_ctx = corridor([(150.0, station())], total_mi=300.0)
+        self.assertFalse(E.solve_plan("A", "B", soc=95, max_soc=50)["feasible"])
+        # the default ceiling still relaxes (charging-desert escape)
+        self.assertTrue(E.solve_plan("A", "B", soc=95)["feasible"])
+
+    def test_zero_distance_trip_is_feasible(self):
+        E._route_ctx = corridor([], total_mi=0.0)
+        r = E.solve_plan("A", "B")
+        self.assertTrue(r["feasible"])
+        self.assertEqual(r["stops"], [])
+
+    def test_reported_soc_in_is_the_true_value_not_the_dp_bucket(self):
+        pct = E.kwh_per_100mi(68) / E.R2["usable_kwh"]
+        E._route_ctx = corridor([(150.0, station(name="A"))], total_mi=300.0)
+        r = E.solve_plan("A", "B", soc=93, arrive_pct=15)
+        stop = r["stops"][0]
+        self.assertAlmostEqual(stop["soc_in"], 93 - 150 * pct, delta=1.0)
+
+    def test_charge_time_matches_the_measured_10_80(self):
+        # R2: 27 min from 10 to 80 (State of Charge test)
+        self.assertAlmostEqual(
+            E.charge_minutes(10, 80, E.R2["usable_kwh"], 250, E.R2["avg_kw"]), 27.0, delta=2.0
+        )
+
+    def test_every_vehicle_has_an_avg_kw(self):
+        for name, v in E.VEHICLES.items():
+            self.assertIn("avg_kw", v, name)
+            self.assertGreater(v["avg_kw"], 50.0, name)
+            self.assertLessEqual(v["avg_kw"], v["peak_kw"], name)
 
 
 if __name__ == "__main__":
