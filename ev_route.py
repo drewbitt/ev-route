@@ -706,18 +706,38 @@ def clear_caches():
     _ROUTE_CTX.clear()
 
 
+# Free-text phrases that mean the site is NOT open to the general public.
+# Sourced from a decision-model classification of all 81 distinct "unknown"
+# hours strings in the feed; these are the ones a plain keyword list missed
+# ("customers only", "service center use only", "Nissan Leaf use only").
+_RESTRICTED = re.compile(
+    r"(fleet|employee|staff|resident|members? only|private|keypad|"
+    r"guest use only|visitor use only|city vehicle use only|service center use only|"
+    r"client use|clients only|for customer use|customer use only|customers only|"
+    r"to customers only|for dealership use|dealership use only|priority given to customers|"
+    r"leaf use only|leafs only|for volt use|service and customer use|"
+    r"for guest use|for employee|for fleet)",
+    re.I,
+)
+
+
 def access_of(st):
-    """open | tesla_only | unknown. Override wins, then the feed's own field."""
+    """open | tesla_only | restricted | unknown. Override wins, then the feed."""
     if st.get("_access"):
         return st["_access"]
+    h = st.get("hours") or ""
+    low = h.lower()
+    # the hours text beats the feed's generic open_to_non_tesla flag: a site
+    # whose own hours say "fleet use only" is not public whatever the flag says
+    if _RESTRICTED.search(h):
+        return "restricted"
+    if "teslas only" in low:
+        return "tesla_only"
     if st.get("open_to_non_tesla") is False:
         return "tesla_only"
     if st.get("open_to_non_tesla") is True:
         return "open"
-    h = (st.get("hours") or "").lower()
-    if "teslas only" in h:
-        return "tesla_only"
-    if "nacs partner" in h or "open to all" in h:
+    if "nacs partner" in low or "open to all" in low:
         return "open"
     return "unknown"
 
@@ -1167,7 +1187,8 @@ def is_dealer(st):
     return not (word in _STREET_SUFFIX and (st.get("dc_ports") or 0) >= 6)
 
 
-def corridor_candidates(geom, max_off, min_kw, include_tesla_only, include_dealers=False):
+def corridor_candidates(geom, max_off, min_kw, include_tesla_only, include_dealers=False,
+                        include_restricted=False):
     """Stations near the polyline: bbox prefilter (cheap) then projection."""
     lats = [p[1] for p in geom]
     lons = [p[0] for p in geom]
@@ -1191,6 +1212,8 @@ def corridor_candidates(geom, max_off, min_kw, include_tesla_only, include_deale
         if not (lat0 <= lat <= lat1 and lon0 <= lon <= lon1):
             continue
         if access_of(st) == "tesla_only" and not include_tesla_only:
+            continue
+        if access_of(st) == "restricted" and not include_restricted:
             continue
         kw = st.get("max_kw")
         if kw is not None and kw < min_kw:
@@ -1228,6 +1251,8 @@ def cmd_near(args):
         if not st.get("lat"):
             continue
         if access_of(st) == "tesla_only" and not args.include_tesla_only:
+            continue
+        if access_of(st) == "restricted" and not getattr(args, "include_restricted", False):
             continue
         if st.get("max_kw") is not None and st["max_kw"] < args.min_kw:
             continue
@@ -1299,7 +1324,12 @@ def route_rows(args):
     # speed-scaled consumption, so $/100mi and detour match what `plan` uses
     billed100 = billed_kwh_per_100mi(veh, args.speed)
     cands, cum = corridor_candidates(
-        geom, args.max_off, args.min_kw, args.include_tesla_only, args.include_dealers
+        geom,
+        args.max_off,
+        args.min_kw,
+        args.include_tesla_only,
+        args.include_dealers,
+        getattr(args, "include_restricted", False),
     )
     rows = []
     for mark, off, st in cands:
@@ -1373,7 +1403,8 @@ def cmd_rank(args):
 _ROUTE_CTX = {}
 
 
-def _route_ctx(src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=None):
+def _route_ctx(src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=None,
+               include_restricted=False):
     """OSRM geometry + corridor projection, memoised per process.
 
     `trip` solves the same route once per membership variant (up to 20x); the
@@ -1396,7 +1427,9 @@ def _route_ctx(src, dst, max_off, min_kw, include_tesla_only, include_dealers, c
     b = parse_place(dst, cache)
     vpts = [parse_place(v, cache) for v in (via or ())]
     geom, total_mi, _ = osrm_route(a, b, vpts or None)
-    cands, _cum = corridor_candidates(geom, max_off, min_kw, include_tesla_only, include_dealers)
+    cands, _cum = corridor_candidates(
+        geom, max_off, min_kw, include_tesla_only, include_dealers, include_restricted
+    )
     val = (geom, total_mi, cands)
     _ROUTE_CTX[key] = val
     return val
@@ -1428,6 +1461,7 @@ def solve_plan(
     include_tesla_only=False,
     strict_hours=False,
     include_dealers=False,
+    include_restricted=False,
     cache=None,
 ):
     """Shortest path over (station, SoC) states. Returns a dict, never prints.
@@ -1445,7 +1479,8 @@ def solve_plan(
         avg_kw = veh.get("avg_kw", 110.0)
     cache = cache or load_geo()
     _geom, total_mi, cands = _route_ctx(
-        src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=via
+        src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=via,
+        include_restricted=include_restricted,
     )
 
     # ambient temperature: explicit --temp wins, else optionally look it up
@@ -1620,6 +1655,7 @@ def solve_plan(
             include_tesla_only=include_tesla_only,
             strict_hours=strict_hours,
             include_dealers=include_dealers,
+            include_restricted=include_restricted,
             cache=cache,
         )
         if r2.get("feasible"):
@@ -1824,6 +1860,7 @@ def cmd_plan(args):
         include_tesla_only=args.include_tesla_only,
         strict_hours=args.strict_hours,
         include_dealers=args.include_dealers,
+        include_restricted=getattr(args, "include_restricted", False),
     )
     if not r["feasible"]:
         print("no feasible plan: %s" % r.get("reason", "unknown"))
@@ -1944,6 +1981,7 @@ def _legs(args, memberships, cache):
         include_tesla_only=args.include_tesla_only,
         strict_hours=args.strict_hours,
         include_dealers=args.include_dealers,
+        include_restricted=getattr(args, "include_restricted", False),
         cache=cache,
     )
     res = {"out": out, "back": None, "cost": out.get("total_cost"), "stops": out.get("stops", [])}
@@ -1977,6 +2015,7 @@ def _legs(args, memberships, cache):
                 include_tesla_only=args.include_tesla_only,
                 strict_hours=args.strict_hours,
                 include_dealers=args.include_dealers,
+        include_restricted=getattr(args, "include_restricted", False),
                 cache=cache,
             )
             if not bumped.get("feasible"):
@@ -2018,6 +2057,7 @@ def _legs(args, memberships, cache):
             include_tesla_only=args.include_tesla_only,
             strict_hours=args.strict_hours,
             include_dealers=args.include_dealers,
+        include_restricted=getattr(args, "include_restricted", False),
             cache=cache,
         )
         res["back"] = back
@@ -2193,6 +2233,8 @@ def cmd_worth(args):
             continue
         if access_of(st) == "tesla_only" and not args.include_tesla_only:
             continue
+        if access_of(st) == "restricted" and not getattr(args, "include_restricted", False):
+            continue
         d = hav(pt, (st["lat"], st["lon"]))
         if d > args.radius:
             continue
@@ -2336,6 +2378,7 @@ def cmd_speed(args):
             include_tesla_only=args.include_tesla_only,
             strict_hours=args.strict_hours,
             include_dealers=args.include_dealers,
+        include_restricted=getattr(args, "include_restricted", False),
         )
         if not r["feasible"]:
             rows.append({"speed": v, "feasible": False})
@@ -2434,6 +2477,7 @@ def cmd_compare(args):
             include_tesla_only=args.include_tesla_only,
             strict_hours=args.strict_hours,
             include_dealers=args.include_dealers,
+        include_restricted=getattr(args, "include_restricted", False),
         )
         if not r["feasible"]:
             rows.append({"corridor": c, "feasible": False, "reason": r.get("reason")})
@@ -2541,6 +2585,7 @@ def main():
     p.add_argument("--include-tesla-only", action="store_true")
     p.add_argument("--strict-hours", action="store_true", help="skip stations with unparseable hours (default: treat them as open)")
     p.add_argument("--include-dealers", action="store_true")
+    p.add_argument("--include-restricted", action="store_true", help="keep sites whose hours say fleet/employee/customer-only (default: skip)")
     p.add_argument("--links", action="store_true", help="print a Google Maps link per station")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_near)
@@ -2559,6 +2604,7 @@ def main():
     p.add_argument("--include-tesla-only", action="store_true")
     p.add_argument("--strict-hours", action="store_true", help="skip stations with unparseable hours (default: treat them as open)")
     p.add_argument("--include-dealers", action="store_true")
+    p.add_argument("--include-restricted", action="store_true", help="keep sites whose hours say fleet/employee/customer-only (default: skip)")
     p.add_argument("--links", action="store_true", help="print a Google Maps link per station")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_rank)
@@ -2590,6 +2636,7 @@ def main():
     p.add_argument("--include-tesla-only", action="store_true")
     p.add_argument("--strict-hours", action="store_true", help="skip stations with unparseable hours (default: treat them as open)")
     p.add_argument("--include-dealers", action="store_true")
+    p.add_argument("--include-restricted", action="store_true", help="keep sites whose hours say fleet/employee/customer-only (default: skip)")
     p.add_argument("--links", action="store_true", help="print a Google Maps link per stop")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_plan)
@@ -2631,6 +2678,7 @@ def main():
     p.add_argument("--include-tesla-only", action="store_true")
     p.add_argument("--strict-hours", action="store_true", help="skip stations with unparseable hours (default: treat them as open)")
     p.add_argument("--include-dealers", action="store_true")
+    p.add_argument("--include-restricted", action="store_true", help="keep sites whose hours say fleet/employee/customer-only (default: skip)")
     p.add_argument("--show-plan", action="store_true")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_trip)
@@ -2661,6 +2709,7 @@ def main():
     p.add_argument("--include-tesla-only", action="store_true")
     p.add_argument("--strict-hours", action="store_true", help="skip stations with unparseable hours (default: treat them as open)")
     p.add_argument("--include-dealers", action="store_true")
+    p.add_argument("--include-restricted", action="store_true", help="keep sites whose hours say fleet/employee/customer-only (default: skip)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_speed)
 
@@ -2691,6 +2740,7 @@ def main():
     p.add_argument("--include-tesla-only", action="store_true")
     p.add_argument("--strict-hours", action="store_true", help="skip stations with unparseable hours (default: treat them as open)")
     p.add_argument("--include-dealers", action="store_true")
+    p.add_argument("--include-restricted", action="store_true", help="keep sites whose hours say fleet/employee/customer-only (default: skip)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_compare)
 

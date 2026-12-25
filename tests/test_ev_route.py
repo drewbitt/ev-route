@@ -48,7 +48,8 @@ def station(**kw):
 def corridor(stops, total_mi=300.0):
     """Patch target for _route_ctx: a route with the given stations at miles."""
 
-    def ctx(src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=None):
+    def ctx(src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=None,
+            include_restricted=False):
         return [(-84.4, 39.1), (-84.4, 39.1)], total_mi, [(m, 0.0, s) for m, s in stops]
 
     return ctx
@@ -191,7 +192,7 @@ class TestDealerAndPenalty(Base):
 
     def test_quality_penalty_can_flip_the_pick(self):
         # equal price: the 8-stall site must beat the 1-stall one
-        def ctx(src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=None):
+        def ctx(src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=None, include_restricted=False):
             return (
                 [(-84.4, 39.1), (-84.4, 39.1)],
                 300.0,
@@ -427,7 +428,7 @@ class TestSolvePlan(Base):
         online = station(name="OnLine", price_per_kwh=0.40, member_price=None, network="ChargePoint")
         detour = station(name="Detour", price_per_kwh=0.40, member_price=None, network="ChargePoint")
 
-        def ctx(src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=None):
+        def ctx(src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=None, include_restricted=False):
             return [(-84.4, 39.1), (-84.4, 39.1)], 300.0, [(150.0, 0.0, online), (150.0, 2.5, detour)]
 
         E._route_ctx = ctx
@@ -468,7 +469,7 @@ class TestSolvePlan(Base):
         pct = E.kwh_per_100mi(68) / E.R2["usable_kwh"]
         total = round((95 - 15) / pct, 1) + 35.0
 
-        def ctx(src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=None):
+        def ctx(src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=None, include_restricted=False):
             return (
                 [(-84.4, 39.1), (-84.4, 39.1)],
                 total,
@@ -494,7 +495,7 @@ class TestSolvePlan(Base):
         # regression: the min_stop_kwh drop pass checked feasibility against the
         # WHOLE remaining distance, so a 0-kWh "phantom" stop (which only reset
         # the DP's 5% bucket floor) survived and was reported as a real stop
-        def ctx(src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=None):
+        def ctx(src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=None, include_restricted=False):
             return (
                 [(-84.4, 39.1), (-84.4, 39.1)],
                 300.0,
@@ -529,7 +530,7 @@ class TestSolvePlan(Base):
     def test_detour_cost_is_charged(self):
         # a station 2.5 mi off-corridor must carry a non-zero detour_cost and
         # the total must include it
-        def ctx(src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=None):
+        def ctx(src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=None, include_restricted=False):
             return (
                 [(-84.4, 39.1), (-84.4, 39.1)],
                 300.0,
@@ -619,7 +620,7 @@ class TestSessionFee(Base):
 
     def test_session_fee_can_flip_the_pick(self):
         # equal per-kWh price; the site without a session fee must win
-        def ctx(src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=None):
+        def ctx(src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=None, include_restricted=False):
             return [(-84.4, 39.1), (-84.4, 39.1)], 300.0, [
                 (150.0, 0.0, station(name="Fee", price_per_kwh=0.40, member_price=None,
                                      network="ChargePoint", session_fee=0.99)),
@@ -722,7 +723,7 @@ class TestPerf(Base):
                     for i in range(n)
                 ]
 
-                def f(src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=None):
+                def f(src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=None, include_restricted=False):
                     return [(-84.4, 39.1), (-84.4, 39.1)], 900.0, stops
 
                 return f
@@ -1054,7 +1055,7 @@ class TestBilledScaling(Base):
 
     def test_detour_cost_uses_scaled_consumption(self):
         # a 2.5 mi detour at 80 mph must cost more than at 60 mph
-        def ctx(src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=None):
+        def ctx(src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=None, include_restricted=False):
             return (
                 [(-84.4, 39.1), (-84.4, 39.1)],
                 260.0,
@@ -1090,7 +1091,7 @@ class TestReviewRound2Fixes(Base):
         # an off-corridor stop must need MORE charge to land at the same SoC
 
         def ctx(off):
-            def f(src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=None):
+            def f(src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=None, include_restricted=False):
                 return (
                     [(-84.4, 39.1), (-84.4, 39.1)],
                     342.0,
@@ -1123,7 +1124,7 @@ class TestReviewRound2Fixes(Base):
         # outbound: that skipped the return leg and reported the one-way cost
         import argparse
 
-        def ctx(src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=None):
+        def ctx(src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=None, include_restricted=False):
             return (
                 [(-84.4, 39.1), (-84.4, 39.1)],
                 400.0,
@@ -1144,6 +1145,35 @@ class TestReviewRound2Fixes(Base):
         # unknown - never the outbound-only number
         self.assertFalse(res["back"]["feasible"])
         self.assertIsNone(res["cost"])
+
+class TestRestrictedAccess(Base):
+    """Sites whose hours say fleet/employee/customer-only are not public."""
+
+    def test_restricted_phrases_classified(self):
+        for h in (
+            "Fleet use only",
+            "For fleet use only",
+            "Employee use only",
+            "Employee and fleet use only",
+            "For specified city vehicle use only",
+            "9am-8pm daily; for customer use only",
+            "9- 6pm daily; customers only; pay at service counter",
+            "Service center use only",
+            "Dealership business hours; open to Nissan Leafs only",
+            "Garage business hours; pay lot; keypad activated, instructions on EVSE",
+        ):
+            st = station(hours=h, open_to_non_tesla=True)
+            self.assertEqual(E.access_of(st), "restricted", h)
+
+    def test_reservation_is_not_restricted(self):
+        # a public network that lets you book a slot is still public
+        st = station(hours="24 hours daily; reservation required", open_to_non_tesla=True)
+        self.assertEqual(E.access_of(st), "open")
+
+    def test_public_hours_stay_open(self):
+        for h in ("24 hours daily", "Mon-Fri: 9am-5pm", "Open to all EV drivers"):
+            st = station(hours=h, open_to_non_tesla=True)
+            self.assertEqual(E.access_of(st), "open", h)
 
 
 if __name__ == "__main__":
