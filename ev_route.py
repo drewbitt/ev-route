@@ -757,9 +757,18 @@ def _parse_window(seg):
 
 def _day_set(label):
     """Days a shorthand label covers, or None."""
-    key = label.strip().lower().rstrip(".")
+    key = label.strip().lower().rstrip(".").strip()
     if key in _DAY_SETS:
         return list(_DAY_SETS[key])
+    # "Mon-Fri" / "Tue-Thu" / "Mon-Sun": a day-name range
+    m = re.match(r"^([a-z]{3,9})\s*(?:-|to|through|thru)\s*([a-z]{3,9})$", key)
+    if m:
+        a, b = m.group(1)[:3], m.group(2)[:3]
+        if a in DAY_KEYS and b in DAY_KEYS:
+            i, j = DAY_KEYS.index(a), DAY_KEYS.index(b)
+            if i <= j:
+                return list(range(i, j + 1))
+            return list(range(i, 7)) + list(range(0, j + 1))
     return None
 
 
@@ -799,6 +808,15 @@ def parse_hours(text):
             wins = [w for seg in win_text.split(",") if (w := _parse_window(seg))]
             if wins:
                 return {d: wins for d in days}, "timed"
+    # "Mon-Fri 9am-5pm" / "Weekdays 9am-5pm": day spec first, window second
+    m2 = re.match(r"^([a-z]{3,9}(?:\s*(?:-|to|through|thru)\s*[a-z]{3,9})?)\s+(.+)$", low)
+    if m2:
+        days = _day_set(m2.group(1))
+        if days:
+            wins = [w for seg in m2.group(2).split(";")[0].split(",")
+                    if (w := _parse_window(seg.split(".")[0]))]
+            if wins:
+                return {d: wins for d in days}, "timed"
     # "Mon: 8:00am-7:00pm; Tue: ..." (the feed's timed shape)
     parts = [p.strip() for p in t.split(";") if p.strip()]
     out = {}
@@ -807,10 +825,10 @@ def parse_hours(text):
         if ":" not in p:
             continue
         label, _, rng = p.partition(":")
-        day = label.strip().lower()[:3]
-        if day not in DAY_KEYS:
+        days = _day_set(label) or ([DAY_KEYS.index(label.strip().lower()[:3])]
+                                   if label.strip().lower()[:3] in DAY_KEYS else None)
+        if not days:
             continue
-        d = DAY_KEYS.index(day)
         windows = []
         for seg in rng.split(","):
             seg = seg.strip().lower()
@@ -824,7 +842,8 @@ def parse_hours(text):
                 continue
             windows.append((a, b if b > a else 1440))
         if windows:
-            out[d] = windows
+            for d in days:
+                out[d] = windows
             ok = True
     if ok:
         return out, "timed"
@@ -941,6 +960,30 @@ def effective_rate(st, minute, memberships):
         rate *= 1 - MEMBERSHIPS["walmart"]["pct"]
         notes.append("Walmart+ 10% off (app start)")
     return round(rate, 4), track, notes
+
+
+def rate_over(st, minute, minutes, memberships, samples=4):
+    """Average $/kWh over a charge of `minutes` starting at `minute`.
+
+    A charge that starts 2 minutes before a peak window is not billed at the
+    cheap rate for its whole duration. Sample the schedule across the window
+    and blend. Only stations with a TOU schedule or member track can change
+    mid-charge, so everything else short-circuits to a single lookup.
+    """
+    if minutes <= 0 or not (st.get("time_of_day") or st.get("_tracks")):
+        return effective_rate(st, minute, memberships)
+    tot = 0.0
+    seen = 0
+    for i in range(samples):
+        m = int(minute + minutes * (i + 0.5) / samples) % 1440
+        r, _t, _n = effective_rate(st, m, memberships)
+        if r is not None:
+            tot += r
+            seen += 1
+    if not seen:
+        return effective_rate(st, minute, memberships)
+    _rate, track, notes = effective_rate(st, minute, memberships)
+    return round(tot / seen, 4), track, notes
 
 
 # ------------------------------------------------------------------ output ----
@@ -1229,7 +1272,7 @@ def route_rows(args):
         oa = open_at(st, _m, day)
         if oa is False:
             continue
-        if oa is None and not args.strict_hours:
+        if oa is None and args.strict_hours:
             continue
         rate, track, notes = effective_rate(st, minute, memberships)
         detour_mi = 2 * off
@@ -1407,7 +1450,15 @@ def solve_plan(
         if oa is None:
             notes.append("hours unknown")
         nodes.append(
-            {"mile": mark, "off": off, "st": st, "rate": rate, "track": track, "notes": "; ".join(notes)}
+            {
+                "mile": mark,
+                "off": off,
+                "st": st,
+                "rate": rate,
+                "track": track,
+                "notes": "; ".join(notes),
+                "minute": minute,
+            }
         )
     nodes.append({"mile": total_mi, "off": 0.0, "st": None, "rate": None, "track": None, "notes": ""})
     N = len(nodes)
@@ -1443,7 +1494,12 @@ def solve_plan(
                 billed = kwh / 0.90
                 kw = min((node["st"].get("max_kw") or 60), veh["peak_kw"])
                 charge_min = charge_minutes(s, s2, usable, kw, avg_kw)
-                energy_cost = billed * node["rate"]
+                # a charge that straddles a price change is billed at a blend,
+                # not at the arrival-minute rate for its whole duration
+                e_rate = rate_over(node["st"], node["minute"], charge_min, memberships)[0]
+                if e_rate is None:
+                    e_rate = node["rate"]
+                energy_cost = billed * e_rate
                 # the detour out and back costs energy too; charge it at the
                 # same rate, otherwise a cheap station 3 mi off-corridor looks
                 # free and wins on sticker price alone.
@@ -1582,7 +1638,10 @@ def solve_plan(
         billed = kwh / 0.90
         kw = min((node["st"].get("max_kw") or 60), veh["peak_kw"])
         cmin = charge_minutes(real_soc, target, usable, kw, avg_kw)
-        ecost = billed * node["rate"]
+        e_rate = rate_over(node["st"], node.get("minute", 0), cmin, memberships)[0]
+        if e_rate is None:
+            e_rate = node["rate"]
+        ecost = billed * e_rate
         detour = 2.0 * node["off"] * veh["billed_kwh_per_100mi"] / 100.0 * node["rate"]
         c = (
             ecost
@@ -1600,14 +1659,19 @@ def solve_plan(
     # lands above arrive_pct - otherwise the plan would contradict its own floor.
     if min_stop_kwh > 0:
         kept, soc_now, prev_m = [], float(soc), 0.0
-        for ci in charge_idx:
+        for pos, ci in enumerate(charge_idx):
             node = nodes[path[ci][2]]
             soc_now -= (node["mile"] - prev_m) * pct_per_mile
             kwh_i = path[ci][7]
             if kwh_i < min_stop_kwh:
-                # does skipping it still land above the arrival floor?
-                rest = total_mi - node["mile"]
-                if soc_now - rest * pct_per_mile >= arrive_pct - 1e-9:
+                # Can we skip it? Only the leg to the NEXT checkpoint matters -
+                # that stop refills. Checking the whole remaining distance here
+                # kept 0-kWh "phantom" stops whose only job was to reset the
+                # reserve floor for the DP's 5% buckets.
+                nxt = charge_idx[pos + 1] if pos + 1 < len(charge_idx) else None
+                nxt_mile = nodes[path[nxt][2]]["mile"] if nxt is not None else total_mi
+                floor = reserve_pct if nxt is not None else arrive_pct
+                if soc_now - (nxt_mile - node["mile"]) * pct_per_mile >= floor - 1e-9:
                     continue
             kept.append(ci)
             soc_now += kwh_i / usable * 100.0

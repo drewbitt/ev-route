@@ -490,32 +490,41 @@ class TestSolvePlan(Base):
         r = E.solve_plan("A", "B", soc=95, max_off=3.0)
         self.assertEqual(r["stops"][0]["name"], "OnLine")
 
-    def test_stop_overhead_changes_the_pick(self):
-        # a cheap stop early + an expensive one late: with no per-stop time
-        # cost the DP happily takes the zero-kWh "stop" at the cheap one;
-        # with a real overhead it skips it and charges once at the expensive one
+    def test_no_zero_kwh_phantom_stop(self):
+        # regression: the min_stop_kwh drop pass checked feasibility against the
+        # WHOLE remaining distance, so a 0-kWh "phantom" stop (which only reset
+        # the DP's 5% bucket floor) survived and was reported as a real stop
         def ctx(src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=None):
             return (
                 [(-84.4, 39.1), (-84.4, 39.1)],
                 300.0,
                 [
                     (
-                        100.0,
+                        104.0,
                         0.0,
-                        station(name="Cheap", price_per_kwh=0.30, member_price=None, network="ChargePoint"),
+                        station(name="Cheap", price_per_kwh=0.20, member_price=None, network="ChargePoint"),
                     ),
                     (
-                        200.0,
+                        198.0,
                         0.0,
-                        station(name="Top", price_per_kwh=0.60, member_price=None, network="ChargePoint"),
+                        station(name="Top", price_per_kwh=0.50, member_price=None, network="ChargePoint"),
                     ),
                 ],
             )
 
         E._route_ctx = ctx
-        loose = E.solve_plan("A", "B", soc=95, max_off=3.0, stop_overhead=0)
-        tight = E.solve_plan("A", "B", soc=95, max_off=3.0, stop_overhead=20)
-        self.assertGreater(len(loose["stops"]), len(tight["stops"]))
+        r = E.solve_plan("A", "B", soc=95, max_off=3.0, vot=0.0)
+        self.assertTrue(r["feasible"])
+        for s in r["stops"]:
+            self.assertGreater(s["kwh"], 0.0, "zero-kWh phantom stop in %r" % (s["name"],))
+
+    def test_stop_overhead_still_weighs(self):
+        # a per-stop overhead must still be able to change the plan
+        E._route_ctx = corridor([(150.0, station())], total_mi=300.0)
+        loose = E.solve_plan("A", "B", soc=95, stop_overhead=0)
+        tight = E.solve_plan("A", "B", soc=95, stop_overhead=20)
+        self.assertGreater(loose["total_cost"], 0)
+        self.assertGreater(tight["time_cost"], loose["time_cost"])
 
     def test_detour_cost_is_charged(self):
         # a station 2.5 mi off-corridor must carry a non-zero detour_cost and
@@ -958,6 +967,76 @@ class TestHoursParsing(Base):
         )
         self.assertTrue(E.solve_plan("A", "B", soc=95)["feasible"])
         self.assertFalse(E.solve_plan("A", "B", soc=95, strict_hours=True)["feasible"])
+
+class TestRouteRowsHours(Base):
+    """rank/route_rows must treat unknown hours the same way plan does."""
+
+    def _rows(self, stations, **kw):
+        import argparse
+
+        args = argparse.Namespace(
+            src="39.1,-84.4", dst="39.1,-84.4", depart="12:00", speed=68.0,
+            max_off=5.0, min_kw=50.0, kwh=60.0, top=15, member="",
+            via=None, include_tesla_only=False, strict_hours=False,
+            include_dealers=True, links=False, json=True,
+        )
+        for k, v in kw.items():
+            setattr(args, k, v)
+        saved_ctx, saved_st = E._route_ctx, E.merged_stations
+        saved_osrm, saved_geo = E.osrm_route, E.load_geo
+        E.osrm_route = lambda a, b, via=None: ([(-84.4, 39.1), (-84.4, 39.1)], 300.0, 4.0)
+        E.load_geo = lambda: {}
+        E.merged_stations = lambda: stations
+        E._route_ctx = lambda *a, **k: ([(-84.4, 39.1), (-84.4, 39.1)], 300.0, [(150.0, 0.0, s) for s in stations])
+        try:
+            return E.route_rows(args)
+        finally:
+            E._route_ctx, E.merged_stations = saved_ctx, saved_st
+            E.osrm_route, E.load_geo = saved_osrm, saved_geo
+
+    def test_route_rows_keeps_unknown_hours_by_default(self):
+        st = station(name="Mystery", hours="call ahead", price_per_kwh=0.40, member_price=None)
+        self.assertEqual(len(self._rows([st])[0]), 1)
+        self.assertEqual(len(self._rows([st], strict_hours=True)[0]), 0)
+
+class TestRateOver(Base):
+    """A charge that straddles a price change is billed at a blend."""
+
+    def _st(self):
+        return {
+            "name": "TOU", "network": "ChargePoint", "max_kw": 250, "dc_ports": 8,
+            "hours": "24 hours daily", "price_per_kwh": 0.60, "member_price": None,
+            "time_of_day": [{"start": "11:00", "end": "12:30", "price_per_kwh": 0.10, "label": "cheap"}],
+        }
+
+    def test_blend_differs_from_arrival_rate(self):
+        st = self._st()
+        self.assertEqual(E.effective_rate(st, 12 * 60 + 28, set())[0], 0.10)
+        blended = E.rate_over(st, 12 * 60 + 28, 27, set())[0]
+        self.assertGreater(blended, 0.10)
+
+    def test_short_charge_stays_cheap(self):
+        st = self._st()
+        blended = E.rate_over(st, 12 * 60 + 28, 1, set())[0]
+        self.assertAlmostEqual(blended, 0.10, delta=0.05)
+
+    def test_no_schedule_short_circuits(self):
+        st = {"name": "Flat", "network": "ChargePoint", "price_per_kwh": 0.40,
+              "member_price": None, "time_of_day": []}
+        self.assertEqual(E.rate_over(st, 720, 30, set())[0], 0.40)
+
+
+class TestDayRangeParsing(Base):
+    def test_day_range_forms(self):
+        for t in ("Mon-Fri 9am-5pm", "Monday-Friday 9am-5pm", "Mon-Fri: 9am-5pm"):
+            w, k = E.parse_hours(t)
+            self.assertEqual(k, "timed", t)
+            self.assertEqual(sorted(w), [0, 1, 2, 3, 4], t)
+
+    def test_weekend_range(self):
+        w, k = E.parse_hours("Sat-Sun 10am-4pm")
+        self.assertEqual(k, "timed")
+        self.assertEqual(sorted(w), [5, 6])
 
 
 if __name__ == "__main__":
