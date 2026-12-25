@@ -1118,6 +1118,33 @@ class TestReviewRound2Fixes(Base):
         self.assertEqual(k, "timed")
         self.assertEqual(sorted(w), [0, 1, 2, 3, 4])
 
+    def test_infeasible_bump_does_not_report_outbound_cost_as_trip_cost(self):
+        # a bump re-solve that goes infeasible must not overwrite the feasible
+        # outbound: that skipped the return leg and reported the one-way cost
+        import argparse
+
+        def ctx(src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=None):
+            return (
+                [(-84.4, 39.1), (-84.4, 39.1)],
+                400.0,
+                [(200.0, 0.0, station(name="Mid", price_per_kwh=0.40, member_price=None))],
+            )
+
+        E._route_ctx = ctx
+        args = argparse.Namespace(
+            src="A", dst="B", depart="12:00", return_time="17:00", soc=90.0, member="",
+            speed=68.0, max_off=3.0, min_kw=50.0, reserve_pct=10.0, arrive_pct=15.0,
+            max_soc=80.0, usable=None, range_mi=None, vehicle=None, avg_kw=None,
+            highway_factor=1.0, vot=25.0, stop_overhead=4.0, min_stop_kwh=5.0,
+            via=None, temp=None, auto_weather=False, include_tesla_only=False,
+            strict_hours=False, include_dealers=False, one_way=False,
+        )
+        res = E._legs(args, set(), {})
+        # the return leg is unreachable from a 15% arrival, so the trip cost is
+        # unknown - never the outbound-only number
+        self.assertFalse(res["back"]["feasible"])
+        self.assertIsNone(res["cost"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1951,7 +1951,7 @@ def _legs(args, memberships, cache):
         # landing on the arrival floor leaves too little to reach the first
         # charger on the way home; ask for a bigger buffer and re-solve
         for bump in (25.0, 35.0, 45.0):
-            out = solve_plan(
+            bumped = solve_plan(
                 args.src,
                 args.dst,
                 depart=args.depart,
@@ -1979,8 +1979,12 @@ def _legs(args, memberships, cache):
                 include_dealers=args.include_dealers,
                 cache=cache,
             )
-            if not out.get("feasible"):
+            if not bumped.get("feasible"):
+                # keep the previous feasible `out`: an infeasible bump must not
+                # overwrite it (that skipped the return leg and reported the
+                # outbound-only cost as the trip cost)
                 break
+            out = bumped
             res["out"] = out
             res["cost"] = out.get("total_cost")
             res["stops"] = out.get("stops", [])
