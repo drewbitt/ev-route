@@ -1,49 +1,73 @@
 # ev-route
 
-Cheapest DC fast charging along a drive. Stdlib-only Python, no API keys.
+Cheapest DC fast charging along a drive.
 
-Built for agents: every subcommand takes `--json`, every answer is deterministic,
-and the whole thing is one file with no dependencies.
+It is one stdlib Python file with no API keys. It picks the charging stops,
+prices them at the hour you arrive, and answers whether a membership is worth
+buying for that particular trip.
 
-## Features
+## For agents
 
-- **plan** - cheapest charge plan for a trip: picks stops by price at the hour you
-  arrive, and values your time, so a cheaper-but-slower stop does not win by default.
-- **trip** - should you buy a membership for *this* trip? Prices the round trip
-  with and without each plan and nets out the monthly fee.
-- **near** / **rank** - stations near a place, or within `--max-off` of a route,
-  priced at your arrival hour.
-- **worth** - membership break-even in kWh/month and miles/month.
-- **compare** - price several corridors between the same endpoints.
-- **speed** - which cruising speed is cheapest all-in, drive time included.
-- Time-of-day pricing, session fees, dealer-site exclusion, cold-weather derate.
-- Vehicle presets with real highway range, not just the EPA number.
-- JSON always carries `lat`/`lon` and Google/Apple Maps links per stop.
+- Every subcommand takes `--json`, and the same input gives the same output.
+- One file, no dependencies. `python3 ev_route.py --help` is the whole surface.
+- Each stop carries `lat`, `lon`, and Google and Apple Maps links.
+- A plan prints its own objective (money, valued time, quality), so a model can
+  re-rank or explain the pick without recomputing anything.
+- A bad vehicle or plan name exits non-zero with a one-line message.
+
+## What it does
+
+`plan` is the main one. It solves a shortest path over (station, state of
+charge) states, prices every stop at the hour you would arrive, and charges you
+for the minutes the stop costs. A cheaper but slower stop does not win by
+default.
+
+`trip` answers the membership question for one trip: it prices the round trip
+with and without each plan, then nets out the monthly fee. Plans discount the
+same stops, so it searches subsets and reports the single best.
+
+The rest:
+
+- `near` / `rank`: stations near a point, or within `--max-off` of a route.
+- `worth`: membership break-even in kWh per month and miles per month.
+- `compare`: several corridors between the same endpoints.
+- `speed`: which cruising speed is cheapest all-in, drive time included.
+- `fetch`: cache the free US price feed.
 
 ## Use
 
 ```bash
-python3 ev_route.py fetch --states ALL      # cache the free US price feed
+python3 ev_route.py fetch --states ALL
 python3 ev_route.py plan --from "Cincinnati, OH" --to "Atlanta, GA"
 python3 ev_route.py trip --from "Cincinnati, OH" --to "Atlanta, GA" --member tesla,ea
 python3 ev_route.py plan --from "A" --to "B" --json
 ```
 
-Defaults describe a Rivian R2. `--vehicle` switches the whole model:
+## How it prices
 
-```bash
-python3 ev_route.py plan --from "Cincinnati, OH" --to "Atlanta, GA" --vehicle model-y
-# r2 (default), model-y, ioniq-5, ev6, mach-e, equinox
-```
+Time-of-day windows come from each station's own schedule. Session fees count
+once per stop. Dealer lots are skipped unless you ask for them.
 
-Each preset carries usable kWh, EPA range, peak DC kW, and a **measured**
-highway range (Car and Driver's 75-mph test, not the EPA figure) - the R2 is a
-box, so it does 260 mi at 75 mph against a 330 mi EPA rating. Consumption is
-`A + B*v^2`, anchored on the EPA highway cycle and the measured highway range,
-so `--speed` moves energy as well as the clock. Override any single value with
-`--usable`, `--range-mi`, `--max-soc`.
-Data: `$EV_ROUTE_CACHE/feed.json` (default `.cache/`), merged with
-`ev_overrides.json`. `NREL_API_KEY` is optional - it adds the DOE AFDC registry.
+Cold weather derates range. Consumption follows `A + B*v^2`, anchored on the EPA
+highway cycle and a measured highway range, so `--speed` moves energy as well as
+the clock.
+
+`--vehicle` swaps the whole model: usable kWh, range, peak DC power and a
+highway range from a 75 mph test rather than the EPA number. Override any single
+value with `--usable`, `--range-mi`, `--max-soc`.
+
+Data lives in `$EV_ROUTE_CACHE/feed.json` (default `.cache/`), merged with
+`ev_overrides.json`. `NREL_API_KEY` is optional and adds the DOE AFDC registry.
+
+## Layering a decision model
+
+The arithmetic gives you the cheapest option. It cannot tell you which option a
+driver would prefer.
+
+The plan keeps money, time and quality as separate fields, so a decision model
+can score the trade-off instead of re-deriving it: hand it the stops and their
+costs, ask which one fits. Whether a 4-minute top-up beats one long stop is a
+preference call, not a price call.
 
 ## Tests
 

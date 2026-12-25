@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ev_route.py - cheapest DC fast charging along a drive, R2-shaped.
+"""ev_route.py - cheapest DC fast charging along a drive.
 
 Subcommands:
 
@@ -11,8 +11,9 @@ Subcommands:
   rank    Stations within --max-off of an OSRM route, priced at the hour you
           would arrive, plus detour cost; ranked by cost to add --kwh.
             ev_route.py rank --from "..." --to "..." --depart 06:30
-  plan    Cheapest charge plan for the R2: shortest path over (station, SoC)
-          states, priced at the hour you would arrive, with charge time valued.
+  plan    Cheapest charge plan for the vehicle: shortest path over (station,
+          SoC) states, priced at the hour you would arrive, with charge time
+          valued.
             ev_route.py plan --from "..." --to "..." --depart 06:30
   worth   Membership break-even: kWh/month and miles/month from the
           public-vs-member delta at the stations near you.
