@@ -1,0 +1,126 @@
+{
+  "_doc": "Hand-entered corrections + TOU windows the free ev-price-feed does not carry. Every row names its source URL and the date read. Keyed by station_ref (nrel:<id>) where known, else by exact feed name. Windows are LOCAL time, [start, end) with '24:00' as end-of-day; a window whose start > end wraps midnight. tracks: public / member (Tesla-vehicle or Rivian-member rate) / single.",
+  "updated": "2026-12-24",
+  "stations": {
+    "nrel:463492": {
+      "name": "Walmart EV Charging (Red Bank Rd)",
+      "access": "open",
+      "tracks": {
+        "single": {
+          "schedule": [
+            {"from": "00:00", "to": "08:00", "rate": 0.29},
+            {"from": "08:00", "to": "22:00", "rate": 0.47},
+            {"from": "22:00", "to": "24:00", "rate": 0.29}
+          ]
+        }
+      },
+      "note": "Walmart 10% member discount applies on top when the session is started and paid in the Walmart app; no idle fee; no Plug & Charge.",
+      "source": "https://dcfctracker.com/stations/463492",
+      "read": "2026-12-24"
+    },
+    "nrel:258265": {
+      "name": "Tesla Supercharger Fairfield, OH",
+      "access": "open",
+      "tracks": {
+        "public": {
+          "schedule": [
+            {"from": "00:00", "to": "04:00", "rate": 0.35},
+            {"from": "04:00", "to": "09:00", "rate": 0.35},
+            {"from": "09:00", "to": "23:00", "rate": 0.68},
+            {"from": "23:00", "to": "24:00", "rate": 0.35}
+          ]
+        },
+        "member": {
+          "schedule": [
+            {"from": "00:00", "to": "04:00", "rate": 0.25},
+            {"from": "04:00", "to": "09:00", "rate": 0.25},
+            {"from": "09:00", "to": "23:00", "rate": 0.50},
+            {"from": "23:00", "to": "24:00", "rate": 0.25}
+          ]
+        }
+      },
+      "note": "NACS partner enabled: open to non-Teslas. Member rate requires the $12.99/mo Supercharging Membership AND starting the session in the Tesla app (plug-and-charge bills the public rate).",
+      "source": "https://dcfctracker.com/stations/258265",
+      "read": "2026-12-24"
+    },
+    "nrel:323266": {
+      "name": "Tesla Supercharger Loveland, OH",
+      "access": "open",
+      "tracks": {
+        "public": {
+          "schedule": [
+            {"from": "00:00", "to": "04:00", "rate": 0.33},
+            {"from": "04:00", "to": "08:00", "rate": 0.33},
+            {"from": "08:00", "to": "23:00", "rate": 0.66},
+            {"from": "23:00", "to": "24:00", "rate": 0.33}
+          ]
+        },
+        "member": {
+          "schedule": [
+            {"from": "00:00", "to": "04:00", "rate": 0.24},
+            {"from": "04:00", "to": "08:00", "rate": 0.24},
+            {"from": "08:00", "to": "23:00", "rate": 0.44},
+            {"from": "23:00", "to": "24:00", "rate": 0.24}
+          ]
+        }
+      },
+      "note": "NACS partner enabled: open to non-Teslas. Member rate needs the $12.99/mo membership + Tesla app session start.",
+      "source": "https://dcfctracker.com/stations/323266",
+      "read": "2026-12-24"
+    },
+    "nrel:257676": {
+      "name": "Tesla Supercharger West Chester Twp, OH",
+      "access": "open",
+      "tracks": {
+        "public": {
+          "schedule": [
+            {"from": "00:00", "to": "04:00", "rate": 0.37},
+            {"from": "04:00", "to": "08:00", "rate": 0.37},
+            {"from": "08:00", "to": "22:00", "rate": 0.72},
+            {"from": "22:00", "to": "24:00", "rate": 0.37}
+          ]
+        },
+        "member": {
+          "schedule": [
+            {"from": "00:00", "to": "04:00", "rate": 0.25},
+            {"from": "04:00", "to": "08:00", "rate": 0.25},
+            {"from": "08:00", "to": "22:00", "rate": 0.54},
+            {"from": "22:00", "to": "24:00", "rate": 0.25}
+          ]
+        }
+      },
+      "note": "NACS partner enabled: open to non-Teslas. Member rate needs the $12.99/mo membership + Tesla app session start.",
+      "source": "https://dcfctracker.com/stations/257676",
+      "read": "2026-12-24"
+    },
+    "nrel:116810": {
+      "name": "Tesla Supercharger Cincinnati, OH (Marburg Ave)",
+      "access": "tesla_only",
+      "note": "Tesla vehicles only. R2 cannot use it.",
+      "source": "https://dcfctracker.com/stations/116810",
+      "read": "2026-12-24"
+    },
+    "nrel:102354": {
+      "name": "Tesla Supercharger West Cincinnati, OH (Harrison Ave)",
+      "access": "tesla_only",
+      "note": "Tesla vehicles only. R2 cannot use it.",
+      "source": "https://dcfctracker.com/stations/102354",
+      "read": "2026-12-24"
+    },
+    "nrel:133326": {
+      "name": "Electrify America Harpers Station",
+      "access": "open",
+      "price_range": [0.40, 0.56],
+      "note": "TOU exists (price range $0.40-$0.56) but the window hours are not published on the tracker page; peak 0.56 used, off-peak could be 0.40. Pass+ takes ~25% off.",
+      "source": "https://dcfctracker.com/stations/133326",
+      "read": "2026-12-24"
+    },
+    "nrel:218992": {
+      "name": "Electrify America Meijer #224 (Geier Dr)",
+      "access": "open",
+      "note": "Flat $0.40/kWh (price cut from $0.52 on Nov 13, 2026). Pass+ ~25% off.",
+      "source": "https://dcfctracker.com/stations/218992",
+      "read": "2026-12-24"
+    }
+  }
+}

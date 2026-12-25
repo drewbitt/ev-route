@@ -1,0 +1,19 @@
+[tasks.test]
+description = "Run the ev_route test suite (uv-managed pytest)"
+run = "env -u PYTHONPATH uv run pytest -q"
+
+[tasks.lint]
+description = "ruff check the tool and its tests"
+run = "env -u PYTHONPATH uv run ruff check ."
+
+[tasks.fmt]
+description = "Format the tool and its tests"
+run = "env -u PYTHONPATH uv run ruff format ."
+
+[tasks.bench]
+description = "Run the stdlib performance benchmarks"
+run = "python3 tests/bench_ev_route.py"
+
+[tasks.ci]
+description = "lint + test + bench"
+depends = ["lint", "test", "bench"]
