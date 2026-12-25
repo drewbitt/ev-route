@@ -727,21 +727,78 @@ def access_of(st):
 DAY_KEYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 
 
+# "always open" phrasings a network prints instead of a schedule
+_ALWAYS_OPEN = (
+    "24 hours", "24 hours daily", "24/7", "open 24", "always open",
+    "open to all ev drivers", "open to all",
+)
+# day shorthand in daily schedules: "9am-5pm M-F"
+_DAY_SETS = {
+    "m-f": [0, 1, 2, 3, 4], "mon-fri": [0, 1, 2, 3, 4], "weekdays": [0, 1, 2, 3, 4],
+    "s-s": [5, 6], "weekends": [5, 6], "sat-sun": [5, 6],
+    "daily": [0, 1, 2, 3, 4, 5, 6], "all days": [0, 1, 2, 3, 4, 5, 6],
+}
+_WIN_RE = re.compile(
+    r"^(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*-\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$"
+)
+
+
+def _parse_window(seg):
+    m = _WIN_RE.match(seg.strip().lower())
+    if not m:
+        return None
+    h1, m1, ap1, h2, m2, ap2 = m.groups()
+    a = _to_min(h1, m1, ap1)
+    b = _to_min(h2, m2, ap2)
+    if a is None or b is None:
+        return None
+    return (a, b if b > a else 1440)
+
+
+def _day_set(label):
+    """Days a shorthand label covers, or None."""
+    key = label.strip().lower().rstrip(".")
+    if key in _DAY_SETS:
+        return list(_DAY_SETS[key])
+    return None
+
+
 def parse_hours(text):
     """Return (windows_by_day, kind).
 
     kind: "24h" when always open; "unknown" when the text is too vague to
     trust (e.g. "Dealership business hours"); "timed" when per-day windows
     parsed. windows_by_day maps weekday 0..6 -> [(start_min, end_min), ...].
+
+    Handles the shapes networks actually publish:
+      "Mon: 8:00am-7:00pm; Tue: ..."   (feed's per-day shape)
+      "6:00am-12:00am daily"           (one window, all days)
+      "9am-5pm M-F"                    (one window, weekday set)
+      "12:00am-2:00am, 8:00am-12:00am daily"  (multiple windows)
     """
     t = (text or "").strip()
     if not t:
         return None, "unknown"
     low = t.lower()
-    if low.startswith("24 hours") or "24 hours daily" in low:
+    if any(p in low for p in _ALWAYS_OPEN):
         return None, "24h"
     if "business hours" in low or "see front desk" in low or "call" in low:
         return None, "unknown"
+    if "fleet use only" in low or "vehicle use only" in low:
+        return None, "unknown"
+
+    # "HH:MM am-HH:MM pm [daily|M-F|weekdays]" - one schedule for a day set
+    m = re.match(
+        r"^((?:[0-9: ]+\s*(?:am|pm)?\s*-\s*[0-9: ]+\s*(?:am|pm)?)(?:\s*,\s*[0-9: ]+\s*(?:am|pm)?\s*-\s*[0-9: ]+\s*(?:am|pm)?)*)\s*(.*)$",
+        low,
+    )
+    if m:
+        win_text, rest = m.group(1).strip(), m.group(2).strip()
+        days = _day_set(rest) or _day_set(rest.split(".")[0]) or None
+        if days:
+            wins = [w for seg in win_text.split(",") if (w := _parse_window(seg))]
+            if wins:
+                return {d: wins for d in days}, "timed"
     # "Mon: 8:00am-7:00pm; Tue: ..." (the feed's timed shape)
     parts = [p.strip() for p in t.split(";") if p.strip()]
     out = {}
@@ -1104,7 +1161,7 @@ def cmd_near(args):
         oa = open_at(st, minute, dt.date.today().weekday())
         if oa is False:
             continue
-        if oa is None and not args.include_unknown_hours:
+        if oa is None and args.strict_hours:
             continue
         rate, track, notes = effective_rate(st, minute, memberships)
         rows.append(
@@ -1172,7 +1229,7 @@ def route_rows(args):
         oa = open_at(st, _m, day)
         if oa is False:
             continue
-        if oa is None and not args.include_unknown_hours:
+        if oa is None and not args.strict_hours:
             continue
         rate, track, notes = effective_rate(st, minute, memberships)
         detour_mi = 2 * off
@@ -1289,7 +1346,7 @@ def solve_plan(
     temp_c=None,
     auto_weather=False,
     include_tesla_only=False,
-    include_unknown_hours=False,
+    strict_hours=False,
     include_dealers=False,
     cache=None,
 ):
@@ -1339,7 +1396,11 @@ def solve_plan(
         oa = open_at(st, minute, day)
         if oa is False:
             continue
-        if oa is None and not include_unknown_hours:
+        # unknown hours are treated as OPEN: nearly every US DC site is 24/7 or
+        # has long hours, and `hours: null` is common (1.8k stations). Excluding
+        # them costs coverage for no safety. --strict-hours restores the old
+        # skip-unknown behaviour for callers who want it.
+        if oa is None and strict_hours:
             continue
         rate, track, notes = effective_rate(st, minute, memberships)
         notes = list(notes)
@@ -1456,7 +1517,7 @@ def solve_plan(
             temp_c=temp_c,
             auto_weather=auto_weather,
             include_tesla_only=include_tesla_only,
-            include_unknown_hours=include_unknown_hours,
+            strict_hours=strict_hours,
             include_dealers=include_dealers,
             cache=cache,
         )
@@ -1646,13 +1707,13 @@ def cmd_plan(args):
         temp_c=args.temp,
         auto_weather=args.auto_weather,
         include_tesla_only=args.include_tesla_only,
-        include_unknown_hours=args.include_unknown_hours,
+        strict_hours=args.strict_hours,
         include_dealers=args.include_dealers,
     )
     if not r["feasible"]:
         print("no feasible plan: %s" % r.get("reason", "unknown"))
         print(
-            "  try --max-off %.0f, --min-kw 25, --include-unknown-hours, or a fuller feed"
+            "  try --max-off %.0f, --min-kw 25, or a fuller feed"
             % max(3.0, args.max_off * 2)
         )
         return
@@ -1766,7 +1827,7 @@ def _legs(args, memberships, cache):
         temp_c=args.temp,
         auto_weather=args.auto_weather,
         include_tesla_only=args.include_tesla_only,
-        include_unknown_hours=args.include_unknown_hours,
+        strict_hours=args.strict_hours,
         include_dealers=args.include_dealers,
         cache=cache,
     )
@@ -1799,7 +1860,7 @@ def _legs(args, memberships, cache):
                 temp_c=args.temp,
                 auto_weather=args.auto_weather,
                 include_tesla_only=args.include_tesla_only,
-                include_unknown_hours=args.include_unknown_hours,
+                strict_hours=args.strict_hours,
                 include_dealers=args.include_dealers,
                 cache=cache,
             )
@@ -1836,7 +1897,7 @@ def _legs(args, memberships, cache):
             temp_c=args.temp,
             auto_weather=args.auto_weather,
             include_tesla_only=args.include_tesla_only,
-            include_unknown_hours=args.include_unknown_hours,
+            strict_hours=args.strict_hours,
             include_dealers=args.include_dealers,
             cache=cache,
         )
@@ -2154,7 +2215,7 @@ def cmd_speed(args):
             temp_c=args.temp,
             auto_weather=args.auto_weather,
             include_tesla_only=args.include_tesla_only,
-            include_unknown_hours=args.include_unknown_hours,
+            strict_hours=args.strict_hours,
             include_dealers=args.include_dealers,
         )
         if not r["feasible"]:
@@ -2249,8 +2310,10 @@ def cmd_compare(args):
             stop_overhead=args.stop_overhead,
             min_stop_kwh=args.min_stop_kwh,
             via=via,
+            temp_c=args.temp,
+            auto_weather=args.auto_weather,
             include_tesla_only=args.include_tesla_only,
-            include_unknown_hours=args.include_unknown_hours,
+            strict_hours=args.strict_hours,
             include_dealers=args.include_dealers,
         )
         if not r["feasible"]:
@@ -2357,7 +2420,7 @@ def main():
     p.add_argument("--member", default="", help="comma list: tesla,ea,evgo,evgoplusmax,walmart,chargepoint,rivian")
     p.add_argument("--via", action="append", metavar="PLACE", help="waypoint to force a corridor, repeatable")
     p.add_argument("--include-tesla-only", action="store_true")
-    p.add_argument("--include-unknown-hours", action="store_true")
+    p.add_argument("--strict-hours", action="store_true", help="skip stations with unparseable hours (default: treat them as open)")
     p.add_argument("--include-dealers", action="store_true")
     p.add_argument("--links", action="store_true", help="print a Google Maps link per station")
     p.add_argument("--json", action="store_true")
@@ -2375,7 +2438,7 @@ def main():
     p.add_argument("--member", default="")
     p.add_argument("--via", action="append", metavar="PLACE", help="waypoint to force a corridor, repeatable")
     p.add_argument("--include-tesla-only", action="store_true")
-    p.add_argument("--include-unknown-hours", action="store_true")
+    p.add_argument("--strict-hours", action="store_true", help="skip stations with unparseable hours (default: treat them as open)")
     p.add_argument("--include-dealers", action="store_true")
     p.add_argument("--links", action="store_true", help="print a Google Maps link per station")
     p.add_argument("--json", action="store_true")
@@ -2406,7 +2469,7 @@ def main():
     p.add_argument("--member", default="")
     p.add_argument("--via", action="append", metavar="PLACE", help="waypoint to force a corridor, repeatable")
     p.add_argument("--include-tesla-only", action="store_true")
-    p.add_argument("--include-unknown-hours", action="store_true")
+    p.add_argument("--strict-hours", action="store_true", help="skip stations with unparseable hours (default: treat them as open)")
     p.add_argument("--include-dealers", action="store_true")
     p.add_argument("--links", action="store_true", help="print a Google Maps link per stop")
     p.add_argument("--json", action="store_true")
@@ -2447,7 +2510,7 @@ def main():
     p.add_argument("--member", default="", help="memberships you already have")
     p.add_argument("--via", action="append", metavar="PLACE", help="waypoint to force a corridor, repeatable")
     p.add_argument("--include-tesla-only", action="store_true")
-    p.add_argument("--include-unknown-hours", action="store_true")
+    p.add_argument("--strict-hours", action="store_true", help="skip stations with unparseable hours (default: treat them as open)")
     p.add_argument("--include-dealers", action="store_true")
     p.add_argument("--show-plan", action="store_true")
     p.add_argument("--json", action="store_true")
@@ -2477,7 +2540,7 @@ def main():
     p.add_argument("--member", default="")
     p.add_argument("--via", action="append", metavar="PLACE", help="waypoint to force a corridor, repeatable")
     p.add_argument("--include-tesla-only", action="store_true")
-    p.add_argument("--include-unknown-hours", action="store_true")
+    p.add_argument("--strict-hours", action="store_true", help="skip stations with unparseable hours (default: treat them as open)")
     p.add_argument("--include-dealers", action="store_true")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_speed)
@@ -2507,7 +2570,7 @@ def main():
     p.add_argument("--auto-weather", action="store_true", help="look up forecast temp at the route midpoint (Open-Meteo, keyless)")
     p.add_argument("--member", default="")
     p.add_argument("--include-tesla-only", action="store_true")
-    p.add_argument("--include-unknown-hours", action="store_true")
+    p.add_argument("--strict-hours", action="store_true", help="skip stations with unparseable hours (default: treat them as open)")
     p.add_argument("--include-dealers", action="store_true")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_compare)

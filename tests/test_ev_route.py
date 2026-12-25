@@ -257,8 +257,10 @@ class TestDealerAndPenalty(Base):
             ],
             total_mi=300.0,
         )
-        self.assertFalse(E.solve_plan("A", "B", soc=95)["feasible"])
-        self.assertTrue(E.solve_plan("A", "B", soc=95, include_unknown_hours=True)["feasible"])
+        # unknown hours are treated as OPEN by default (they mostly are 24/7);
+        # --strict-hours restores the old skip-unknown behaviour
+        self.assertTrue(E.solve_plan("A", "B", soc=95)["feasible"])
+        self.assertFalse(E.solve_plan("A", "B", soc=95, strict_hours=True)["feasible"])
 
     def test_site_penalty_single_stall(self):
         self.assertEqual(E.site_penalty({"dc_ports": 1}), 1.5)
@@ -747,7 +749,7 @@ class TestNearFilter(Base):
             kwh=60,
             member="",
             include_tesla_only=False,
-            include_unknown_hours=False,
+            strict_hours=False,
             include_dealers=True,
             links=False,
             json=True,
@@ -764,10 +766,10 @@ class TestNearFilter(Base):
             E.merged_stations = saved
         return json.loads(buf.getvalue())
 
-    def test_near_drops_unknown_hours_by_default(self):
+    def test_near_keeps_unknown_hours_by_default(self):
         st = station(name="Mystery", hours="call ahead", lat=39.1, lon=-84.4)
-        self.assertEqual(self._near([st]), [])
-        self.assertEqual(len(self._near([st], include_unknown_hours=True)), 1)
+        self.assertEqual(len(self._near([st])), 1)
+        self.assertEqual(self._near([st], strict_hours=True), [])
 
     def test_near_drops_tesla_only_by_default(self):
         st = station(name="TeslaOnly", open_to_non_tesla=False, lat=39.1, lon=-84.4)
@@ -919,6 +921,43 @@ class TestLogicFixes(Base):
             self.assertIn("avg_kw", v, name)
             self.assertGreater(v["avg_kw"], 50.0, name)
             self.assertLessEqual(v["avg_kw"], v["peak_kw"], name)
+
+class TestHoursParsing(Base):
+    """The shapes networks actually publish, and the unknown-hours default."""
+
+    def test_daily_single_window(self):
+        w, k = E.parse_hours("6:00am-12:00am daily")
+        self.assertEqual(k, "timed")
+        self.assertEqual(w[0], [(360, 1440)])
+        self.assertEqual(len(w), 7)
+
+    def test_weekdays_shorthand(self):
+        w, k = E.parse_hours("9am-5pm M-F")
+        self.assertEqual(k, "timed")
+        self.assertEqual(sorted(w), [0, 1, 2, 3, 4])
+        self.assertEqual(w[0], [(540, 1020)])
+
+    def test_multi_window_daily(self):
+        w, k = E.parse_hours("12:00am-2:00am, 8:00am-12:00am daily")
+        self.assertEqual(k, "timed")
+        self.assertEqual(w[0], [(0, 120), (480, 1440)])
+
+    def test_always_open_phrases(self):
+        for t in ("24 hours daily", "Open to all EV drivers", "24/7"):
+            self.assertEqual(E.parse_hours(t)[1], "24h", t)
+
+    def test_vague_hours_stay_unknown(self):
+        for t in ("Dealership business hours", "call ahead", "Fleet use only"):
+            self.assertEqual(E.parse_hours(t)[1], "unknown", t)
+
+    def test_unknown_hours_are_open_by_default(self):
+        # the default flipped: an unknown-hours station is usable unless
+        # --strict-hours is passed
+        E._route_ctx = corridor(
+            [(150.0, station(hours="call ahead", price_per_kwh=0.40, member_price=None))], total_mi=300.0
+        )
+        self.assertTrue(E.solve_plan("A", "B", soc=95)["feasible"])
+        self.assertFalse(E.solve_plan("A", "B", soc=95, strict_hours=True)["feasible"])
 
 
 if __name__ == "__main__":
