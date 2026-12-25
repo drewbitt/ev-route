@@ -1038,6 +1038,34 @@ class TestDayRangeParsing(Base):
         self.assertEqual(k, "timed")
         self.assertEqual(sorted(w), [5, 6])
 
+class TestBilledScaling(Base):
+    """Detour cost and $/100mi must follow the speed curve, not a static EPA number."""
+
+    def test_billed_kwh_scales_with_speed(self):
+        slow = E.billed_kwh_per_100mi(E.R2, 60)
+        fast = E.billed_kwh_per_100mi(E.R2, 80)
+        self.assertLess(slow, fast)
+
+    def test_billed_matches_plan_consumption(self):
+        # billed = curve / 0.9 charging loss
+        self.assertAlmostEqual(
+            E.billed_kwh_per_100mi(E.R2, 68), E.kwh_per_100mi(68) / 0.90, places=6
+        )
+
+    def test_detour_cost_uses_scaled_consumption(self):
+        # a 2.5 mi detour at 80 mph must cost more than at 60 mph
+        def ctx(src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=None):
+            return (
+                [(-84.4, 39.1), (-84.4, 39.1)],
+                260.0,
+                [(130.0, 2.5, station(name="Off", price_per_kwh=0.40, member_price=None))],
+            )
+
+        E._route_ctx = ctx
+        slow = E.solve_plan("A", "B", soc=95, speed=60)
+        fast = E.solve_plan("A", "B", soc=95, speed=80)
+        self.assertGreater(fast["detour_cost"], slow["detour_cost"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

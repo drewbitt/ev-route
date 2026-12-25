@@ -962,6 +962,16 @@ def effective_rate(st, minute, memberships):
     return round(rate, 4), track, notes
 
 
+def billed_kwh_per_100mi(veh, speed, highway_factor=1.0, temp_factor=1.0):
+    """Wall-side kWh/100mi at a cruising speed: the speed curve / charging loss.
+
+    detour cost and the displayed $/100mi must use the SAME consumption the
+    plan used, or they drift when --speed / --temp / --range-mi move it.
+    """
+    curve = speed_curve(veh["usable_kwh"], veh["hw_mi"], veh.get("hw_mph", 75.0), veh.get("hw_mpge", 96.0))
+    return kwh_per_100mi(speed, highway_factor, curve) * temp_factor / 0.90
+
+
 def rate_over(st, minute, minutes, memberships, samples=4):
     """Average $/kWh over a charge of `minutes` starting at `minute`.
 
@@ -1188,6 +1198,8 @@ def cmd_near(args):
     pt = parse_place(args.at, cache)
     memberships = set(x.strip().lower() for x in (args.member or "").split(",") if x.strip())
     minute = hhmm(args.hour) if ":" in args.hour else int(args.hour) * 60
+    # speed-scaled consumption so $/100mi matches what `plan` would use
+    billed100 = billed_kwh_per_100mi(veh, getattr(args, "speed", 68.0) or 68.0)
     rows = []
     for st in merged_stations():
         if not st.get("lat"):
@@ -1216,7 +1228,7 @@ def cmd_near(args):
                 "off": 0.0,
                 "rate": rate,
                 "track": track,
-                "per100": round(rate * veh["billed_kwh_per_100mi"], 2) if rate else None,
+                "per100": round(rate * billed100, 2) if rate else None,
                 "total": round(rate * args.kwh, 2) if rate else None,
                 "kw": st.get("max_kw"),
                 "access": access_of(st),
@@ -1261,6 +1273,8 @@ def route_rows(args):
         cum.append(cum[-1] + hav((geom[i - 1][1], geom[i - 1][0]), (geom[i][1], geom[i][0])))
     memberships = set(x.strip().lower() for x in (args.member or "").split(",") if x.strip())
     dep = hhmm(args.depart)
+    # speed-scaled consumption, so $/100mi and detour match what `plan` uses
+    billed100 = billed_kwh_per_100mi(veh, args.speed)
     cands, cum = corridor_candidates(
         geom, args.max_off, args.min_kw, args.include_tesla_only, args.include_dealers
     )
@@ -1276,7 +1290,7 @@ def route_rows(args):
             continue
         rate, track, notes = effective_rate(st, minute, memberships)
         detour_mi = 2 * off
-        detour_kwh = detour_mi * veh["billed_kwh_per_100mi"] / 100.0
+        detour_kwh = detour_mi * billed100 / 100.0
         total = None
         if rate is not None:
             total = rate * (args.kwh + detour_kwh)
@@ -1288,7 +1302,7 @@ def route_rows(args):
                 "off": round(off, 2),
                 "rate": rate,
                 "track": track,
-                "per100": round(rate * veh["billed_kwh_per_100mi"], 2) if rate else None,
+                "per100": round(rate * billed100, 2) if rate else None,
                 "total": round(total, 2) if total else None,
                 "arrive": "%02d:%02d" % (minute // 60, minute % 60),
                 "kw": st.get("max_kw"),
@@ -1432,6 +1446,10 @@ def solve_plan(
             k100 *= implied / ref_k100
     # k100 is kWh per 100 mi, so % of pack per mile is k100/usable
     pct_per_mile = k100 / usable
+    # the same consumption the plan drives with, at the wall (billed). Detour
+    # cost and the printed $/100mi must use THIS, not the static EPA constant,
+    # or they drift whenever --speed/--temp/--range-mi move the curve.
+    billed100 = k100 / 0.90
 
     nodes = [{"mile": 0.0, "off": 0.0, "st": None, "rate": None, "track": None, "notes": ""}]
     for mark, off, st in cands:
@@ -1503,7 +1521,7 @@ def solve_plan(
                 # the detour out and back costs energy too; charge it at the
                 # same rate, otherwise a cheap station 3 mi off-corridor looks
                 # free and wins on sticker price alone.
-                detour_kwh = 2.0 * node["off"] * veh["billed_kwh_per_100mi"] / 100.0
+                detour_kwh = 2.0 * node["off"] * billed100 / 100.0
                 detour_cost = detour_kwh * node["rate"]
                 # every stop costs fixed time: pull in, plug in, authenticate,
                 # walk back. Without it the optimizer takes 3-minute top-ups
@@ -1642,7 +1660,7 @@ def solve_plan(
         if e_rate is None:
             e_rate = node["rate"]
         ecost = billed * e_rate
-        detour = 2.0 * node["off"] * veh["billed_kwh_per_100mi"] / 100.0 * node["rate"]
+        detour = 2.0 * node["off"] * billed100 / 100.0 * node["rate"]
         c = (
             ecost
             + detour
@@ -1701,9 +1719,7 @@ def solve_plan(
                 "soc_out": nsoc,
                 "kwh": round(kwh, 1),
                 "cost": round(ecost, 2),
-                "detour_cost": round(
-                    2.0 * node["off"] * veh["billed_kwh_per_100mi"] / 100.0 * node["rate"], 2
-                ),
+                "detour_cost": round(2.0 * node["off"] * billed100 / 100.0 * node["rate"], 2),
                 "time_cost": round((cmin + stop_overhead) * vot / 60.0, 2),
                 "session_fee": round(session_fee_of(node["st"], memberships), 2),
                 "charge_min": round(cmin, 0),
@@ -1720,7 +1736,7 @@ def solve_plan(
             }
         )
         total_cost += ecost
-        total_detour += 2.0 * node["off"] * veh["billed_kwh_per_100mi"] / 100.0 * node["rate"]
+        total_detour += 2.0 * node["off"] * billed100 / 100.0 * node["rate"]
         total_fees += session_fee_of(node["st"], memberships)
         total_time += (cmin + stop_overhead) * vot / 60.0
         total_pen += site_penalty(node["st"])
