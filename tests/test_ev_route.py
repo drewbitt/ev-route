@@ -1067,5 +1067,57 @@ class TestBilledScaling(Base):
         self.assertGreater(fast["detour_cost"], slow["detour_cost"])
 
 
+class TestReviewRound2Fixes(Base):
+    """Fixes from the independent review pass."""
+
+    def test_bbox_pad_covers_east_west_stations(self):
+        # a degree of longitude is narrower than a degree of latitude, so a
+        # station due east within max_off used to fall outside the bbox
+        import math
+
+        lat, lon = 39.0, -84.0
+        dlon = 2.9 / (69.17 * math.cos(math.radians(lat)))
+        st = station(name="East", lat=lat, lon=lon + dlon)
+        saved = E.merged_stations
+        E.merged_stations = lambda: [st]
+        try:
+            out, _cum = E.corridor_candidates([(lon, lat), (lon, lat + 0.01)], 3.0, 50, False, False)
+        finally:
+            E.merged_stations = saved
+        self.assertEqual(len(out), 1)
+
+    def test_detour_energy_counts_against_soc(self):
+        # an off-corridor stop must need MORE charge to land at the same SoC
+
+        def ctx(off):
+            def f(src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=None):
+                return (
+                    [(-84.4, 39.1), (-84.4, 39.1)],
+                    342.0,
+                    [(150.0, off, station(name="S", price_per_kwh=0.40, member_price=None))],
+                )
+
+            return f
+
+        E._route_ctx = ctx(0.0)
+        on = E.solve_plan("A", "B", soc=70)
+        E._route_ctx = ctx(3.0)
+        off = E.solve_plan("A", "B", soc=70)
+        self.assertGreater(off["kwh_added"], on["kwh_added"])
+
+    def test_dealer_street_name_not_flagged(self):
+        # a 12-port IONNA on Kia Parkway is a charger, not a dealership
+        st = {"name": "West Point, GA Rechargery Relay - Kia Pkwy", "network": "IONNA",
+              "dc_ports": 12, "max_kw": 400}
+        self.assertFalse(E.is_dealer(st))
+        # a one-port dealer lot still is one
+        self.assertTrue(E.is_dealer({"name": "KRAUSE FORD PL 1", "dc_ports": 1}))
+
+    def test_day_range_label_expands(self):
+        w, k = E.parse_hours("Mon-Fri: 9am-5pm")
+        self.assertEqual(k, "timed")
+        self.assertEqual(sorted(w), [0, 1, 2, 3, 4])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

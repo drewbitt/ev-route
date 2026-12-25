@@ -1128,6 +1128,15 @@ def site_penalty(st, today=None):
     return pen
 
 
+# A brand word followed by one of these is a street name, not a dealership
+# ("Kia Pkwy"). Matched as a whole word so "st" cannot match "STATION".
+_STREET_SUFFIX = frozenset({
+    "pkwy", "parkway", "blvd", "boulevard", "rd", "road", "st", "street",
+    "ave", "avenue", "hwy", "highway", "dr", "drive", "ln", "lane", "way",
+    "ct", "court", "pl", "place", "cir", "circle", "ter", "terrace",
+})
+
+
 def is_dealer(st):
     """Dealership site: facility_type CAR_DEALER, hours that say dealership /
     customer-use, or a car-brand name on a site that is not a charging network.
@@ -1146,7 +1155,16 @@ def is_dealer(st):
     n = (st.get("name") or "").lower()
     if any(k in n for k in _NETBRAND):
         return False
-    return bool(_BRANDS.search(n))
+    m = _BRANDS.search(n)
+    if not m:
+        return False
+    # A brand word in a street name ("Kia Pkwy") is a location, not a dealer.
+    # Only trust that when the site is a big first-party highway charger: a
+    # 12-port IONNA on Kia Parkway is obviously not a dealership lot, while
+    # "KRAUSE FORD PL 1" (1 port) really is one.
+    tail = n[m.end():].lstrip()
+    word = tail.split()[0].strip(".,") if tail.split() else ""
+    return not (word in _STREET_SUFFIX and (st.get("dc_ports") or 0) >= 6)
 
 
 def corridor_candidates(geom, max_off, min_kw, include_tesla_only, include_dealers=False):
@@ -1154,8 +1172,13 @@ def corridor_candidates(geom, max_off, min_kw, include_tesla_only, include_deale
     lats = [p[1] for p in geom]
     lons = [p[0] for p in geom]
     pad = max(0.05, max_off / 60.0)
+    # a degree of longitude is narrower than a degree of latitude by cos(lat),
+    # so an east/west station within max_off can sit outside a pad sized for
+    # latitude. Widen the longitude pad by 1/cos of the highest |lat| in play.
+    worst = max(abs(min(lats)), abs(max(lats)), 1.0)
+    lon_pad = pad / max(0.2, math.cos(math.radians(worst)))
     lat0, lat1 = min(lats) - pad, max(lats) + pad
-    lon0, lon1 = min(lons) - pad, max(lons) + pad
+    lon0, lon1 = min(lons) - lon_pad, max(lons) + lon_pad
     cum = [0.0]
     for i in range(1, len(geom)):
         cum.append(cum[-1] + hav((geom[i - 1][1], geom[i - 1][0]), (geom[i][1], geom[i][0])))
@@ -1550,7 +1573,11 @@ def solve_plan(
                 break
             if d_mi <= 0 and j != DEST:
                 continue
-            sj = s - d_mi * pct_per_mile
+            # the detour to an off-corridor station costs energy as well as
+            # money: off miles out and off miles back. Deduct it here (once,
+            # on arrival) or the arrival SoC is optimistic by the detour.
+            extra_mi = 2.0 * nodes[j]["off"]
+            sj = s - (d_mi + extra_mi) * pct_per_mile
             if sj < 0:
                 continue
             if j == DEST and sj < arrive_pct:
@@ -1646,6 +1673,9 @@ def solve_plan(
     for k, ci in enumerate(charge_idx):
         node = nodes[path[ci][2]]
         real_soc -= (node["mile"] - real_prev_mile) * pct_per_mile
+        # the detour out-and-back burns pack too (the DP edge counts it; the
+        # continuous recompute must agree or the two disagree at the end)
+        real_soc -= 2.0 * node["off"] * pct_per_mile
         nxt_mile = nodes[path[charge_idx[k + 1]][2]]["mile"] if k + 1 < len(charge_idx) else total_mi
         need_after = arrive_pct if k + 1 == len(charge_idx) else reserve_pct
         target = need_after + (nxt_mile - node["mile"]) * pct_per_mile
@@ -1742,7 +1772,12 @@ def solve_plan(
         total_pen += site_penalty(node["st"])
         total_charge += cmin
 
-    soc_arr = soc - total_mi * pct_per_mile + sum(s["kwh"] for s in stops) / usable * 100.0
+    detour_mi_total = sum(2.0 * s["off"] for s in stops)
+    soc_arr = (
+        soc
+        - (total_mi + detour_mi_total) * pct_per_mile
+        + sum(s["kwh"] for s in stops) / usable * 100.0
+    )
     return {
         "feasible": True,
         "route_mi": round(total_mi, 1),
