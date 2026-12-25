@@ -2,7 +2,7 @@
 
 Cheapest DC fast charging along a drive, and around a point.
 
-One stdlib Python file, no API keys. It picks the charging stops, prices them
+One stdlib Python file, no API key required. It picks the charging stops, prices them
 at the hour you arrive, and answers whether a membership is worth buying for
 that particular trip.
 
@@ -20,16 +20,20 @@ python3 ev_route.py trip --from "Cincinnati, OH" --to "Atlanta, GA" --member tes
 python3 ev_route.py near --at "Chicago, IL" --radius 5 --hour 9
 ```
 
-Or without cloning, through uv:
+Or without cloning, straight from the repo:
 
 ```bash
-uvx --from . ev-route fetch --states ALL
-uvx --from . ev-route plan --from "Cincinnati, OH" --to "Atlanta, GA"
+uvx --from git+https://github.com/drewbitt/ev-route.git ev-route fetch --states ALL
+uvx --from git+https://github.com/drewbitt/ev-route.git ev-route plan --from "Cincinnati, OH" --to "Atlanta, GA"
 ```
 
-Run `fetch` once and the rest works offline against the cache. There is nothing
-to install beyond Python itself. A checkout caches in `.cache/`, an installed
-wheel in `~/.cache/ev-route`.
+`uvx --from . ev-route ...` also works inside a checkout, but uv caches the built
+package, so pass `--no-cache` after editing or pulling.
+
+Run `fetch` once and the rest reads the cache. Python 3.12 or newer. A checkout
+caches in `.cache/` and reads `ev_overrides.json` beside the script; an installed
+wheel caches in `$XDG_CACHE_HOME/ev-route` (or `~/.cache/ev-route`) and ships no
+overrides, so its time-of-day prices are the raw feed.
 
 ## Commands
 
@@ -49,13 +53,14 @@ with and without each plan, then nets out the monthly fee.
 - `fetch`: cache the free US price feed.
 
 Every flag, every default and the JSON shapes are in
-[docs/cli.md](docs/cli.md). `python3 ev_route.py <cmd> --help` prints the same
-thing at the terminal.
+[docs/cli.md](docs/cli.md). `python3 ev_route.py <cmd> --help` lists the flags at
+the terminal.
 
 ## For agents
 
-- `--json` on every subcommand, with the same output for the same input.
-- One file with no dependencies and no config to read first.
+- `--json` on every subcommand. An infeasible plan still returns JSON, with
+  `feasible: false` and a `reason`.
+- One file with no dependencies and nothing to configure before the first run.
 - Each stop carries `lat`, `lon`, and Google and Apple Maps links.
 - A plan prints its own objective (money, valued time, quality), so you can
   re-rank or explain the pick without recomputing it.
@@ -79,8 +84,8 @@ highway range from a 75 mph test rather than the EPA number. Override any single
 value with `--usable`, `--range-mi`, `--max-soc`.
 
 Data lives in `$EV_ROUTE_CACHE/feed.json`, or `.cache/` beside the script in a
-checkout and `~/.cache/ev-route` when installed as a wheel. Merged with
-`ev_overrides.json`. `NREL_API_KEY` is optional and adds the DOE AFDC registry.
+checkout and `~/.cache/ev-route` when installed as a wheel. `NREL_API_KEY` is
+optional and adds the DOE AFDC registry.
 
 ## Layering a decision model
 

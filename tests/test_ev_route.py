@@ -1179,6 +1179,21 @@ class TestRestrictedAccess(Base):
 class TestGeocodeCountryGuard(Base):
     """A non-US place must fail loudly, not resolve to a same-named US town."""
 
+    def setUp(self):
+        super().setUp()
+        # geocode() calls save_geo() on the real GEO_CACHE; redirect it so the
+        # suite never overwrites the user's cached coordinates
+        import tempfile
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self._saved_geo = E.GEO_CACHE
+        E.GEO_CACHE = os.path.join(self._tmp.name, "geocode.json")
+
+    def tearDown(self):
+        E.GEO_CACHE = self._saved_geo
+        self._tmp.cleanup()
+        super().tearDown()
+
     def test_non_us_place_exits(self):
         saved = E.http_json
 
@@ -1223,19 +1238,60 @@ class TestInstalledPackageFallbacks(Base):
         import tempfile
 
         saved_env = os.environ.pop("EV_ROUTE_CACHE", None)
-        saved_base = E.BASE_DIR
+        saved_base, saved_ov = E.BASE_DIR, E.OVERRIDES_PATH
         try:
             with tempfile.TemporaryDirectory() as ro:
                 os.chmod(ro, 0o500)
                 E.BASE_DIR = ro
+                E.OVERRIDES_PATH = os.path.join(ro, "ev_overrides.json")
                 got = E._default_cache_dir()
                 os.chmod(ro, 0o700)
         finally:
-            E.BASE_DIR = saved_base
+            E.BASE_DIR, E.OVERRIDES_PATH = saved_base, saved_ov
             if saved_env is not None:
                 os.environ["EV_ROUTE_CACHE"] = saved_env
-        self.assertNotEqual(got, os.path.join(ro, ".cache"))
-        self.assertTrue(got.endswith("ev-route"))
+        self.assertTrue(got.endswith("ev-route"), got)
+
+    def test_writable_base_without_overrides_falls_back_to_xdg(self):
+        # this is the uvx / wheel case: uv's archive-v0 is WRITABLE but ships
+        # no ev_overrides.json, so a writability check alone is not enough
+        import os
+        import tempfile
+
+        saved_env = os.environ.pop("EV_ROUTE_CACHE", None)
+        saved_base, saved_ov = E.BASE_DIR, E.OVERRIDES_PATH
+        try:
+            with tempfile.TemporaryDirectory() as base:
+                E.BASE_DIR = base
+                E.OVERRIDES_PATH = os.path.join(base, "ev_overrides.json")
+                got = E._default_cache_dir()
+        finally:
+            E.BASE_DIR, E.OVERRIDES_PATH = saved_base, saved_ov
+            if saved_env is not None:
+                os.environ["EV_ROUTE_CACHE"] = saved_env
+        self.assertNotEqual(got, os.path.join(base, ".cache"))
+        self.assertTrue(got.endswith("ev-route"), got)
+
+    def test_checkout_uses_local_cache(self):
+        # writable BASE_DIR + ev_overrides.json beside it -> .cache/
+        import os
+        import tempfile
+
+        saved_env = os.environ.pop("EV_ROUTE_CACHE", None)
+        saved_base, saved_ov = E.BASE_DIR, E.OVERRIDES_PATH
+        try:
+            with tempfile.TemporaryDirectory() as base:
+                ov = os.path.join(base, "ev_overrides.json")
+                with open(ov, "w") as fh:
+                    fh.write('{"stations": {}}')
+                E.BASE_DIR = base
+                E.OVERRIDES_PATH = ov
+                got = E._default_cache_dir()
+        finally:
+            E.BASE_DIR, E.OVERRIDES_PATH = saved_base, saved_ov
+            if saved_env is not None:
+                os.environ["EV_ROUTE_CACHE"] = saved_env
+        self.assertEqual(got, os.path.join(base, ".cache"))
 
     def test_env_cache_dir_wins(self):
         import os

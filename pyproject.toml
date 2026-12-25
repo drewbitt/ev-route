@@ -24,7 +24,6 @@ package = true           # uvx --from . ev-route works via the script entry
 [tool.ruff]
 line-length = 110
 target-version = "py312"
-# this pyproject sits in a shared scripts dir with ~200 unrelated files:
 # scope the linter to this tool and its tests
 include = ["ev_route.py", "tests/**/*.py"]
 exclude = ["tests/__pycache__"]

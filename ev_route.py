@@ -655,14 +655,15 @@ def afdc_dc_sites(states):
     return out
 
 
-def fetch_feed(states):
+def fetch_feed(states, quiet=False):
     """Download the free feed. `states` is a list of state codes, or ["ALL"]
     for the whole national file (~13 MB, one request)."""
     os.makedirs(CACHE_DIR, exist_ok=True)
     if states == ["ALL"]:
         d = http_json("%s/prices.json" % FEED_BASE, timeout=180)
         stations = d.get("stations", [])
-        print("  ALL: %d stations" % len(stations))
+        if not quiet:
+            print("  ALL: %d stations" % len(stations))
         codes = sorted({s.get("state") for s in stations if s.get("state")})
     else:
         stations = []
@@ -670,7 +671,8 @@ def fetch_feed(states):
             url = "%s/states/%s.json" % (FEED_BASE, st.upper())
             d = http_json(url, timeout=60)
             stations.extend(d.get("stations", []))
-            print("  %s: %d stations" % (st.upper(), len(d.get("stations", []))))
+            if not quiet:
+                print("  %s: %d stations" % (st.upper(), len(d.get("stations", []))))
         codes = [s.upper() for s in states]
     # second pass: DOE AFDC fills what the price feed misses
     try:
@@ -678,12 +680,14 @@ def fetch_feed(states):
             codes if states != ["ALL"] else sorted({s.get("state") for s in stations if s.get("state")})
         )
     except Exception as e:
-        print("  afdc: skipped (%s)" % e)
+        if not quiet:
+            print("  afdc: skipped (%s)" % e)
         extra = []
     have = {s.get("nrel_id") for s in stations if s.get("nrel_id")}
     added = [s for s in extra if s.get("nrel_id") and s["nrel_id"] not in have]
     stations.extend(added)
-    print("  afdc: +%d DC sites not in the feed" % len(added))
+    if not quiet:
+        print("  afdc: +%d DC sites not in the feed" % len(added))
     out = {
         "fetched_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
         "source": FEED_BASE,
@@ -697,7 +701,9 @@ def fetch_feed(states):
 
 def load_feed():
     if not os.path.exists(FEED_PATH):
-        raise SystemExit("no cached feed - run: ev_route.py fetch --states OH,KY,IN")
+        raise SystemExit(
+            "no cached feed - run: ev-route fetch --states ALL (or: python3 ev_route.py fetch --states ALL)"
+        )
     with open(FEED_PATH) as f:
         return json.load(f)
 
@@ -940,11 +946,15 @@ def arrival_clock(depart_hhmm, miles, speed, base_date=None):
 
 
 def hhmm(s):
+    """'7' or '07:30' -> minutes past midnight. Bad input exits with a message."""
     s = str(s).strip()
-    if ":" not in s:
-        return int(s) * 60
-    h, m = s.split(":")
-    return int(h) * 60 + int(m)
+    try:
+        if ":" not in s:
+            return int(s) * 60
+        h, m = s.split(":")
+        return int(h) * 60 + int(m)
+    except ValueError:
+        raise SystemExit("bad time %r - use HH or HH:MM (e.g. 7 or 07:30)" % s) from None
 
 
 def window_rate(schedule, minute):
@@ -1277,7 +1287,7 @@ def cmd_near(args):
     veh = vehicle(getattr(args, "vehicle", None))
     pt = parse_place(args.at, cache)
     memberships = set(x.strip().lower() for x in (args.member or "").split(",") if x.strip())
-    minute = hhmm(args.hour) if ":" in args.hour else int(args.hour) * 60
+    minute = hhmm(args.hour)
     # speed-scaled consumption so $/100mi matches what `plan` would use
     billed100 = billed_kwh_per_100mi(veh, getattr(args, "speed", 68.0) or 68.0)
     rows = []
@@ -1897,6 +1907,9 @@ def cmd_plan(args):
         include_restricted=getattr(args, "include_restricted", False),
     )
     if not r["feasible"]:
+        if args.json:
+            print(json.dumps(r, indent=1))
+            return
         print("no feasible plan: %s" % r.get("reason", "unknown"))
         print(
             "  try --max-off %.0f, --min-kw 25, or a fuller feed"
@@ -2114,9 +2127,15 @@ def cmd_trip(args):
 
     base = _legs(args, base_m, cache)
     if not base["out"].get("feasible"):
+        if args.json:
+            print(json.dumps({"feasible": False, "reason": base["out"].get("reason", "check the route/params")}))
+            return
         print("no feasible plan: %s" % base["out"].get("reason", "check the route/params"))
         return
     if base["cost"] is None:
+        if args.json:
+            print(json.dumps({"feasible": False, "reason": "return leg unreachable from the arrival SoC"}))
+            return
         print(
             "outbound is fine but the return leg is not reachable from the "
             "arrival SoC - try --arrive-pct 25 (charge more before you stop) "
@@ -2385,7 +2404,11 @@ def cmd_speed(args):
     energy but costs hours. Without the drive-time term every speed looks
     worse than the last."""
     rows = []
-    for v in [int(x) for x in args.speeds.split(",") if x.strip()]:
+    try:
+        speeds = [int(x) for x in args.speeds.split(",") if x.strip()]
+    except ValueError:
+        raise SystemExit("bad --speeds %r - comma-separated mph, e.g. 60,68,75" % args.speeds) from None
+    for v in speeds:
         r = solve_plan(
             args.src,
             args.dst,
@@ -2585,7 +2608,11 @@ def cmd_fetch(args):
         try:
             old = load_feed()
             old_states = set(old.get("states") or [])
-            if old_states and not set(s.upper() for s in states) >= old_states:
+            if (
+                old_states
+                and not set(s.upper() for s in states) >= old_states
+                and not getattr(args, "json", False)
+            ):
                 print(
                     "note: replacing %d states with %s - long trips outside these "
                     "states will be infeasible (use --states ALL to restore)"
@@ -2593,8 +2620,22 @@ def cmd_fetch(args):
                 )
         except SystemExit:
             pass
-    print("fetching %s" % ",".join(states))
-    out = fetch_feed(states)
+    if not getattr(args, "json", False):
+        print("fetching %s" % ",".join(states))
+    out = fetch_feed(states, quiet=getattr(args, "json", False))
+    if getattr(args, "json", False):
+        print(
+            json.dumps(
+                {
+                    "path": FEED_PATH,
+                    "states": out["states"],
+                    "stations": len(out["stations"]),
+                    "fetched_at": out["fetched_at"],
+                },
+                indent=1,
+            )
+        )
+        return
     print("wrote %s (%d stations, %s)" % (FEED_PATH, len(out["stations"]), out["fetched_at"]))
 
 
@@ -2606,6 +2647,7 @@ def main():
 
     p = sub.add_parser("fetch")
     p.add_argument("--states", default="OH,KY,IN", help="state codes, or ALL for the national file")
+    p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_fetch)
 
     p = sub.add_parser("near")
@@ -2779,6 +2821,16 @@ def main():
     p.set_defaults(func=cmd_compare)
 
     args = ap.parse_args()
+    # validate --member up front: an unknown plan name used to be ignored
+    # silently, which made a typo look like "no membership discount"
+    member = getattr(args, "member", None)
+    if member:
+        known = set(MEMBERSHIPS)
+        bad = [m.strip() for m in member.split(",") if m.strip() and m.strip().lower() not in known]
+        if bad:
+            raise SystemExit(
+                "unknown membership %r - pick from: %s" % (",".join(bad), ", ".join(sorted(known)))
+            )
     args.func(args)
 
 
