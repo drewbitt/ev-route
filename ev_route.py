@@ -59,21 +59,107 @@ FEED_BASE = "https://mjyousse.github.io/ev-price-feed"
 
 UA = {"User-Agent": "ev-route/1.0"}
 
-# R2 Performance, 21" wheels: 87.9 kWh usable, 330 mi EPA -> 26.6 kWh/100mi
-# battery-side; EPA 105 MPGe = 32 kWh/100mi at the wall (billed).
-R2 = {"usable_kwh": 87.9, "range_mi": 330.0, "billed_kwh_per_100mi": 32.0, "peak_kw": 217.0}
+# R2 Performance, 21" wheels: 87.9 kWh usable, 330 mi EPA, 217 kW peak.
+# EPA combined 105 MPGe = 26.6 kWh/100mi battery-side (32 at the wall, billed).
+# hw_mi is the MEASURED steady-state highway range, not an EPA figure: Car and
+# Driver's 75-mph test ran 260 mi (79% of EPA) and MotorTrend saw 253-263 at 70.
+# The R2 is a tall box (Cd ~0.29, big frontal area) so it loses more range at
+# speed than a sedan: 330 EPA but ~260 at 75 mph.
+R2 = {
+    "usable_kwh": 87.9,
+    "range_mi": 330.0,
+    "billed_kwh_per_100mi": 32.0,
+    "peak_kw": 217.0,
+    "hw_mi": 260.0,
+    "hw_mph": 75.0,
+    "hw_mpge": 96.0,
+    "label": "Rivian R2 Performance, 21\" all-season",
+}
 
-# Speed -> consumption. Fit through EPA combined (26.6 kWh/100mi at 48 mph
-# equivalent) and the highway figure the tool used at 68 mph (30.63). Aero drag
-# goes as v^2, so consumption is A + B*v^2. Replaces a flat --highway-factor,
-# which made --speed a no-op on energy (it only moved the clock).
-SPEED_CURVE = {"a": 22.598, "b": 0.001737}
+# Presets, so `--vehicle` covers the common road-trip EVs. Every row needs:
+#   usable_kwh  battery-side usable capacity
+#   range_mi    EPA combined range
+#   hw_mi       MEASURED steady-state highway range (Car and Driver 75 mph test
+#               where published; else the best independent figure)
+#   hw_mph      the speed hw_mi was measured at
+#   hw_mpge     EPA highway MPGe (wall-side; the curve divides out charging loss)
+#   peak_kw     peak DC charge rate (the charge-time model caps at this)
+#   billed_kwh_per_100mi  EPA combined kWh/100mi AT THE WALL (includes losses)
+# hw_mi is the important one: EPA range overstates a highway trip by 15-30%, and
+# a boxy SUV (R2, Cd ~0.29) loses more than a sedan (Model Y, Cd ~0.22).
+VEHICLES = {
+    "r2": R2,
+    "model-y": {
+        "usable_kwh": 74.0, "range_mi": 357.0, "billed_kwh_per_100mi": 25.1,
+        "peak_kw": 250.0, "hw_mi": 270.0, "hw_mph": 75.0, "hw_mpge": 117.0,
+        "label": "Tesla Model Y Premium RWD (Long Range)",
+    },
+    "ioniq-5": {
+        "usable_kwh": 80.0, "range_mi": 318.0, "billed_kwh_per_100mi": 26.5,
+        "peak_kw": 263.0, "hw_mi": 260.0, "hw_mph": 75.0, "hw_mpge": 110.0,
+        "label": "Hyundai Ioniq 5 RWD, 84 kWh",
+    },
+    "ev6": {
+        "usable_kwh": 84.0, "range_mi": 319.0, "billed_kwh_per_100mi": 25.4,
+        "peak_kw": 260.0, "hw_mi": 236.0, "hw_mph": 75.0, "hw_mpge": 101.0,
+        "label": "Kia EV6 Long Range RWD",
+    },
+    "mach-e": {
+        "usable_kwh": 91.0, "range_mi": 320.0, "billed_kwh_per_100mi": 28.0,
+        "peak_kw": 150.0, "hw_mi": 265.0, "hw_mph": 70.0, "hw_mpge": 100.0,
+        "label": "Ford Mustang Mach-E Extended Range RWD",
+    },
+    "equinox": {
+        "usable_kwh": 85.0, "range_mi": 319.0, "billed_kwh_per_100mi": 27.9,
+        "peak_kw": 150.0, "hw_mi": 262.0, "hw_mph": 70.0, "hw_mpge": 101.0,
+        "label": "Chevrolet Equinox EV FWD",
+    },
+}
+
+# Speed -> consumption: k100(v) = A + B*v^2 (rolling + aero drag).
+# Two anchors, both BATTERY-side:
+#   A  from the EPA HIGHWAY cycle (48 mph, MPGe 96 -> 29.25 kWh/100mi). The EPA
+#      MPGe figures are wall-side (they include ~20% charging loss), so divide
+#      by 1.2 before using them; 330 mi at 105 MPGe only reconciles this way.
+#   B  solved so the curve passes through the MEASURED 75 mph range (260 mi,
+#      Car and Driver). That is the number that matters on a road trip: 330 EPA
+#      but 260 at 75 - the R2 is a tall box (Cd ~0.29, big frontal area).
+EPA_HWY_MPGE = 96.0
+CHARGING_LOSS = 1.2
+EPA_REF_MPH = 48.0
 
 
-def kwh_per_100mi(speed, highway_factor=1.0):
+def speed_curve(usable_kwh, hw_mi, hw_mph=75.0, hwy_mpge=EPA_HWY_MPGE):
+    """(a, b) for k100(v) = a + b*v^2: EPA highway cycle anchor, measured
+    highway-range anchor. hw_mi is the steady-state measured range."""
+    y48 = 3370.0 / float(hwy_mpge) / CHARGING_LOSS
+    y75 = usable_kwh / float(hw_mi) * 100.0
+    # solve a + b*48^2 = y48 and a + b*hw_mph^2 = y75
+    b = (y75 - y48) / (hw_mph * hw_mph - EPA_REF_MPH * EPA_REF_MPH)
+    a = y48 - b * EPA_REF_MPH * EPA_REF_MPH
+    return {"a": a, "b": max(b, 0.0)}
+
+
+SPEED_CURVE = speed_curve(R2["usable_kwh"], R2["hw_mi"], R2["hw_mph"])
+
+
+def vehicle(name=None):
+    """Resolve --vehicle to a preset dict. Unknown name lists the options."""
+    if not name:
+        return R2
+    key = name.strip().lower()
+    if key in VEHICLES:
+        return VEHICLES[key]
+    raise SystemExit(
+        "unknown vehicle %r - pick one of: %s" % (name, ", ".join(sorted(VEHICLES)))
+    )
+
+
+def kwh_per_100mi(speed, highway_factor=1.0, curve=None):
     """Battery-side kWh/100mi at a cruising speed, plus a multiplier."""
     v = max(30.0, min(90.0, float(speed)))
-    return (SPEED_CURVE["a"] + SPEED_CURVE["b"] * v * v) * highway_factor
+    c = curve or SPEED_CURVE
+    return (c["a"] + c["b"] * v * v) * highway_factor
 
 
 # --- temperature -----------------------------------------------------------
@@ -993,6 +1079,7 @@ def corridor_candidates(geom, max_off, min_kw, include_tesla_only, include_deale
 
 def cmd_near(args):
     cache = load_geo()
+    veh = vehicle(getattr(args, "vehicle", None))
     pt = parse_place(args.at, cache)
     memberships = set(x.strip().lower() for x in (args.member or "").split(",") if x.strip())
     minute = hhmm(args.hour) if ":" in args.hour else int(args.hour) * 60
@@ -1024,7 +1111,7 @@ def cmd_near(args):
                 "off": 0.0,
                 "rate": rate,
                 "track": track,
-                "per100": round(rate * R2["billed_kwh_per_100mi"], 2) if rate else None,
+                "per100": round(rate * veh["billed_kwh_per_100mi"], 2) if rate else None,
                 "total": round(rate * args.kwh, 2) if rate else None,
                 "kw": st.get("max_kw"),
                 "access": access_of(st),
@@ -1060,6 +1147,7 @@ def cmd_near(args):
 
 def route_rows(args):
     cache = load_geo()
+    veh = vehicle(getattr(args, "vehicle", None))
     a = parse_place(args.src, cache)
     b = parse_place(args.dst, cache)
     geom, total_mi, _ = osrm_route(a, b, [parse_place(v, cache) for v in (args.via or [])] or None)
@@ -1083,7 +1171,7 @@ def route_rows(args):
             continue
         rate, track, notes = effective_rate(st, minute, memberships)
         detour_mi = 2 * off
-        detour_kwh = detour_mi * R2["billed_kwh_per_100mi"] / 100.0
+        detour_kwh = detour_mi * veh["billed_kwh_per_100mi"] / 100.0
         total = None
         if rate is not None:
             total = rate * (args.kwh + detour_kwh)
@@ -1095,7 +1183,7 @@ def route_rows(args):
                 "off": round(off, 2),
                 "rate": rate,
                 "track": track,
-                "per100": round(rate * R2["billed_kwh_per_100mi"], 2) if rate else None,
+                "per100": round(rate * veh["billed_kwh_per_100mi"], 2) if rate else None,
                 "total": round(total, 2) if total else None,
                 "arrive": "%02d:%02d" % (minute // 60, minute % 60),
                 "kw": st.get("max_kw"),
@@ -1184,8 +1272,9 @@ def solve_plan(
     reserve_pct=10.0,
     arrive_pct=15.0,
     max_soc=80.0,
-    usable=R2["usable_kwh"],
+    usable=None,
     range_mi=None,
+    veh=None,
     avg_kw=110.0,
     highway_factor=1.0,
     vot=25.0,
@@ -1207,6 +1296,9 @@ def solve_plan(
     Prices are evaluated at the hour you would arrive, so TOU windows count.
     """
     memberships = set(memberships or ())
+    veh = veh or R2
+    if usable is None:
+        usable = veh["usable_kwh"]
     cache = cache or load_geo()
     _geom, total_mi, cands = _route_ctx(
         src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=via
@@ -1220,13 +1312,14 @@ def solve_plan(
         t_c = ambient_temp_c(mid[1], mid[0])
     t_factor = temperature_factor(t_c)
 
-    k100 = kwh_per_100mi(speed, highway_factor) * t_factor
+    curve = speed_curve(veh["usable_kwh"], veh["hw_mi"], veh.get("hw_mph", 75.0), veh.get("hw_mpge", 96.0))
+    k100 = kwh_per_100mi(speed, highway_factor, curve) * t_factor
     # --range-mi calibrates the speed curve: the curve's consumption at the
     # EPA-combined reference speed is rescaled so that a full pack covers the
     # stated range. Default R2 numbers come out within 0.2% of the curve, so
     # this only bites when someone passes a different vehicle.
     if range_mi:
-        ref_k100 = kwh_per_100mi(48.0)
+        ref_k100 = kwh_per_100mi(48.0, curve=curve)
         implied = usable / float(range_mi) * 100.0
         if ref_k100 > 0:
             k100 *= implied / ref_k100
@@ -1280,13 +1373,13 @@ def solve_plan(
                     continue
                 kwh = (s2 - s) * usable / 100.0
                 billed = kwh / 0.90
-                kw = min((node["st"].get("max_kw") or 60), R2["peak_kw"])
+                kw = min((node["st"].get("max_kw") or 60), veh["peak_kw"])
                 charge_min = charge_minutes(s, s2, usable, kw, avg_kw)
                 energy_cost = billed * node["rate"]
                 # the detour out and back costs energy too; charge it at the
                 # same rate, otherwise a cheap station 3 mi off-corridor looks
                 # free and wins on sticker price alone.
-                detour_kwh = 2.0 * node["off"] * R2["billed_kwh_per_100mi"] / 100.0
+                detour_kwh = 2.0 * node["off"] * veh["billed_kwh_per_100mi"] / 100.0
                 detour_cost = detour_kwh * node["rate"]
                 # every stop costs fixed time: pull in, plug in, authenticate,
                 # walk back. Without it the optimizer takes 3-minute top-ups
@@ -1415,10 +1508,10 @@ def solve_plan(
         pi, psoc, ni, nsoc, action, c, cmin, kwh, ecost = path[ci]
         kwh = (target - real_soc) * usable / 100.0
         billed = kwh / 0.90
-        kw = min((node["st"].get("max_kw") or 60), R2["peak_kw"])
+        kw = min((node["st"].get("max_kw") or 60), veh["peak_kw"])
         cmin = charge_minutes(real_soc, target, usable, kw, avg_kw)
         ecost = billed * node["rate"]
-        detour = 2.0 * node["off"] * R2["billed_kwh_per_100mi"] / 100.0 * node["rate"]
+        detour = 2.0 * node["off"] * veh["billed_kwh_per_100mi"] / 100.0 * node["rate"]
         c = (
             ecost
             + detour
@@ -1473,7 +1566,7 @@ def solve_plan(
                 "kwh": round(kwh, 1),
                 "cost": round(ecost, 2),
                 "detour_cost": round(
-                    2.0 * node["off"] * R2["billed_kwh_per_100mi"] / 100.0 * node["rate"], 2
+                    2.0 * node["off"] * veh["billed_kwh_per_100mi"] / 100.0 * node["rate"], 2
                 ),
                 "time_cost": round((cmin + stop_overhead) * vot / 60.0, 2),
                 "session_fee": round(session_fee_of(node["st"], memberships), 2),
@@ -1491,7 +1584,7 @@ def solve_plan(
             }
         )
         total_cost += ecost
-        total_detour += 2.0 * node["off"] * R2["billed_kwh_per_100mi"] / 100.0 * node["rate"]
+        total_detour += 2.0 * node["off"] * veh["billed_kwh_per_100mi"] / 100.0 * node["rate"]
         total_fees += session_fee_of(node["st"], memberships)
         total_time += (cmin + stop_overhead) * vot / 60.0
         total_pen += site_penalty(node["st"])
@@ -1532,6 +1625,7 @@ def cmd_plan(args):
         max_soc=args.max_soc,
         usable=args.usable,
         range_mi=args.range_mi,
+        veh=vehicle(args.vehicle),
         avg_kw=args.avg_kw,
         highway_factor=args.highway_factor,
         vot=args.vot,
@@ -1651,6 +1745,7 @@ def _legs(args, memberships, cache):
         max_soc=args.max_soc,
         usable=args.usable,
         range_mi=args.range_mi,
+        veh=vehicle(args.vehicle),
         avg_kw=args.avg_kw,
         highway_factor=args.highway_factor,
         vot=args.vot,
@@ -1683,6 +1778,7 @@ def _legs(args, memberships, cache):
                 max_soc=args.max_soc,
                 usable=args.usable,
                 range_mi=args.range_mi,
+                veh=vehicle(args.vehicle),
                 avg_kw=args.avg_kw,
                 highway_factor=args.highway_factor,
                 vot=args.vot,
@@ -1719,6 +1815,7 @@ def _legs(args, memberships, cache):
             max_soc=args.max_soc,
             usable=args.usable,
             range_mi=args.range_mi,
+            veh=vehicle(args.vehicle),
             avg_kw=args.avg_kw,
             highway_factor=args.highway_factor,
             vot=args.vot,
@@ -2036,6 +2133,7 @@ def cmd_speed(args):
             max_soc=args.max_soc,
             usable=args.usable,
             range_mi=args.range_mi,
+            veh=vehicle(args.vehicle),
             avg_kw=args.avg_kw,
             highway_factor=args.highway_factor,
             vot=args.vot,
@@ -2133,6 +2231,7 @@ def cmd_compare(args):
             max_soc=args.max_soc,
             usable=args.usable,
             range_mi=args.range_mi,
+            veh=vehicle(args.vehicle),
             avg_kw=args.avg_kw,
             highway_factor=args.highway_factor,
             vot=args.vot,
@@ -2282,7 +2381,8 @@ def main():
     p.add_argument("--reserve-pct", type=float, default=10)
     p.add_argument("--arrive-pct", type=float, default=15)
     p.add_argument("--max-soc", type=float, default=80)
-    p.add_argument("--usable", type=float, default=R2["usable_kwh"])
+    p.add_argument("--vehicle", default=None, help="preset: r2, model-y, ioniq-5, ev6, mach-e, equinox")
+    p.add_argument("--usable", type=float, default=None)
     p.add_argument("--range-mi", type=float, default=None, help="calibrate consumption to this range (default: the speed curve)")
     p.add_argument("--avg-kw", type=float, default=110)
     p.add_argument("--min-stop-kwh", type=float, default=5, help="drop stops smaller than this (bucket-floor artifacts)")
@@ -2323,7 +2423,8 @@ def main():
     p.add_argument("--reserve-pct", type=float, default=10)
     p.add_argument("--arrive-pct", type=float, default=15)
     p.add_argument("--max-soc", type=float, default=80)
-    p.add_argument("--usable", type=float, default=R2["usable_kwh"])
+    p.add_argument("--vehicle", default=None, help="preset: r2, model-y, ioniq-5, ev6, mach-e, equinox")
+    p.add_argument("--usable", type=float, default=None)
     p.add_argument("--range-mi", type=float, default=None, help="calibrate consumption to this range (default: the speed curve)")
     p.add_argument("--avg-kw", type=float, default=110)
     p.add_argument("--vot", type=float, default=25)
@@ -2352,7 +2453,8 @@ def main():
     p.add_argument("--reserve-pct", type=float, default=10)
     p.add_argument("--arrive-pct", type=float, default=15)
     p.add_argument("--max-soc", type=float, default=80)
-    p.add_argument("--usable", type=float, default=R2["usable_kwh"])
+    p.add_argument("--vehicle", default=None, help="preset: r2, model-y, ioniq-5, ev6, mach-e, equinox")
+    p.add_argument("--usable", type=float, default=None)
     p.add_argument("--range-mi", type=float, default=None, help="calibrate consumption to this range (default: the speed curve)")
     p.add_argument("--avg-kw", type=float, default=110)
     p.add_argument("--vot", type=float, default=25)
@@ -2382,7 +2484,8 @@ def main():
     p.add_argument("--reserve-pct", type=float, default=10)
     p.add_argument("--arrive-pct", type=float, default=15)
     p.add_argument("--max-soc", type=float, default=80)
-    p.add_argument("--usable", type=float, default=R2["usable_kwh"])
+    p.add_argument("--vehicle", default=None, help="preset: r2, model-y, ioniq-5, ev6, mach-e, equinox")
+    p.add_argument("--usable", type=float, default=None)
     p.add_argument("--range-mi", type=float, default=None, help="calibrate consumption to this range (default: the speed curve)")
     p.add_argument("--avg-kw", type=float, default=110)
     p.add_argument("--vot", type=float, default=25)

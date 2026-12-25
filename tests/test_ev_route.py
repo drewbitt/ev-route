@@ -129,8 +129,16 @@ class TestModel(Base):
         slow = E.kwh_per_100mi(55)
         fast = E.kwh_per_100mi(80)
         self.assertLess(slow, fast)
-        # anchored: EPA combined at 48 mph, 30.63 at 68 mph
-        self.assertAlmostEqual(E.kwh_per_100mi(68), 30.63, places=1)
+
+    def test_curve_hits_the_measured_highway_range(self):
+        # the curve is anchored on Car and Driver's 75-mph test: 260 mi
+        k = E.kwh_per_100mi(E.R2["hw_mph"])
+        self.assertAlmostEqual(E.R2["usable_kwh"] / k * 100.0, E.R2["hw_mi"], delta=2.0)
+
+    def test_curve_is_below_epa_at_highway_speed(self):
+        # the R2 is a box: at 75 mph it must not still be at its EPA range
+        k = E.kwh_per_100mi(75)
+        self.assertLess(E.R2["usable_kwh"] / k * 100.0, E.R2["range_mi"])
 
     def test_highway_factor_is_a_multiplier(self):
         self.assertAlmostEqual(E.kwh_per_100mi(68, 1.15), E.kwh_per_100mi(68) * 1.15)
@@ -220,8 +228,13 @@ class TestDealerAndPenalty(Base):
     def test_min_stop_kwh_drops_a_sub_5kwh_stop(self):
         # at a 5% arrival floor the only stop is a ~1 kWh top-up; min_stop_kwh
         # should drop it (the trip still lands above the floor)
+        # place the stop so the required top-up is only a few kWh: just short
+        # of the distance the pack can cover at the 5% floor
+        pct = E.kwh_per_100mi(68) / E.R2["usable_kwh"]
+        total = round((95 - 5) / pct, 1) - 8.0
         E._route_ctx = corridor(
-            [(150.0, station(price_per_kwh=0.40, member_price=None, network="ChargePoint"))], total_mi=250.0
+            [(total - 10.0, station(price_per_kwh=0.40, member_price=None, network="ChargePoint"))],
+            total_mi=total,
         )
         loose = E.solve_plan("A", "B", soc=95, arrive_pct=5, min_stop_kwh=0)
         tight = E.solve_plan("A", "B", soc=95, arrive_pct=5, min_stop_kwh=5)
@@ -385,9 +398,12 @@ class TestSolvePlan(Base):
         self.assertGreaterEqual(r["soc_arrive"], 15.0)
 
     def test_arrival_floor_actually_constrains(self):
-        # 240 mi with no chargers lands at 11.4%: feasible at a 10% floor,
-        # infeasible at 15%. If the floor is ignored this test passes wrongly.
-        E._route_ctx = corridor([], total_mi=240.0)
+        # a distance that lands between the two floors: feasible at 10%,
+        # infeasible at 15%. Derived from the curve so a refit cannot silently
+        # move the boundary.
+        pct = E.kwh_per_100mi(68) / E.R2["usable_kwh"]
+        dist = round((95 - 12) / pct, 1)
+        E._route_ctx = corridor([], total_mi=dist)
         self.assertTrue(E.solve_plan("A", "B", soc=95, arrive_pct=10)["feasible"])
         self.assertFalse(E.solve_plan("A", "B", soc=95, arrive_pct=15)["feasible"])
 
@@ -447,18 +463,21 @@ class TestSolvePlan(Base):
         # a station 2.5 mi off-corridor at $0.40 vs one on-line at $0.42: the
         # detour penalty must keep the on-line stop. With detour zeroed the
         # off-line one wins (that is the regression this pins).
+        pct = E.kwh_per_100mi(68) / E.R2["usable_kwh"]
+        total = round((95 - 15) / pct, 1) + 35.0
+
         def ctx(src, dst, max_off, min_kw, include_tesla_only, include_dealers, cache, via=None):
             return (
                 [(-84.4, 39.1), (-84.4, 39.1)],
-                300.0,
+                total,
                 [
                     (
-                        150.0,
+                        round(total / 2, 1),
                         0.0,
                         station(name="OnLine", price_per_kwh=0.42, member_price=None, network="ChargePoint"),
                     ),
                     (
-                        150.0,
+                        round(total / 2, 1),
                         2.5,
                         station(name="Detour", price_per_kwh=0.40, member_price=None, network="ChargePoint"),
                     ),
@@ -522,7 +541,11 @@ class TestSolvePlan(Base):
     def test_taper_survives_the_polish_pass(self):
         # regression: the post-pass recomputed charge_min with the old flat
         # formula and silently undid the taper
-        E._route_ctx = corridor([(100.0, station())], total_mi=320.0)
+        # the last leg must be long enough that the target SoC is above 80%,
+        # which is where the taper kicks in
+        pct = E.kwh_per_100mi(68) / E.R2["usable_kwh"]
+        total = round((90 - 15) / pct, 1) + 130.0
+        E._route_ctx = corridor([(total - 190.0, station())], total_mi=total)
         r = E.solve_plan("A", "B", soc=90, memberships={"tesla"}, max_soc=95)
         self.assertTrue(r["feasible"])
         stop = r["stops"][0]
@@ -831,6 +854,36 @@ class TestReviewFixes(Base):
     def test_evgo_plans_have_no_session_key(self):
         for k in ("evgo", "evgoplusmax"):
             self.assertNotIn("session", E.MEMBERSHIPS[k])
+
+class TestVehiclePresets(Base):
+    def test_every_preset_has_the_required_keys(self):
+        for name, v in E.VEHICLES.items():
+            for k in ("usable_kwh", "range_mi", "hw_mi", "hw_mph", "hw_mpge", "peak_kw",
+                      "billed_kwh_per_100mi", "label"):
+                self.assertIn(k, v, "%s missing %s" % (name, k))
+
+    def test_curve_hits_each_vehicles_stated_highway_range(self):
+        for name, v in E.VEHICLES.items():
+            c = E.speed_curve(v["usable_kwh"], v["hw_mi"], v["hw_mph"], v["hw_mpge"])
+            k = E.kwh_per_100mi(v["hw_mph"], curve=c)
+            got = v["usable_kwh"] / k * 100.0
+            self.assertAlmostEqual(got, v["hw_mi"], delta=1.0, msg=name)
+
+    def test_highway_range_is_below_epa(self):
+        # every preset must lose range at highway speed - that is the point
+        for name, v in E.VEHICLES.items():
+            self.assertLess(v["hw_mi"], v["range_mi"], name)
+
+    def test_vehicle_resolves_and_rejects(self):
+        self.assertEqual(E.vehicle(None)["usable_kwh"], E.R2["usable_kwh"])
+        self.assertEqual(E.vehicle("model-y")["usable_kwh"], 74.0)
+        with self.assertRaises(SystemExit):
+            E.vehicle("not-a-car")
+
+    def test_r2_highway_range_is_the_measured_one(self):
+        # Car and Driver's 75-mph test, not the EPA number
+        self.assertEqual(E.R2["hw_mi"], 260.0)
+        self.assertEqual(E.R2["hw_mph"], 75.0)
 
 
 if __name__ == "__main__":
