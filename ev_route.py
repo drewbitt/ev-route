@@ -331,13 +331,23 @@ def geocode(q, cache=None):
     if cache.get(key):
         return cache[key]
     url = "https://nominatim.openstreetmap.org/search?" + urllib.parse.urlencode(
-        {"q": q, "format": "json", "limit": 1, "countrycodes": "us"}
+        {"q": q, "format": "json", "limit": 1, "addressdetails": 1}
     )
     val = None
     try:
         r = http_json(url, timeout=20)
         if r:
+            cc = ((r[0].get("address") or {}).get("country_code") or "").lower()
+            if cc and cc != "us":
+                # the feed is US-only; a non-US place must fail loudly rather
+                # than silently resolve to a same-named US town
+                raise SystemExit(
+                    "%r is in %s - ev-route covers the United States only (the price feed is US-only)"
+                    % (q, (r[0].get("address") or {}).get("country") or cc.upper())
+                )
             val = [float(r[0]["lat"]), float(r[0]["lon"])]
+    except SystemExit:
+        raise
     except Exception:
         pass
     time.sleep(1.1)

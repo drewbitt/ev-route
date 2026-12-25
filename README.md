@@ -1,10 +1,13 @@
 # ev-route
 
-Cheapest DC fast charging along a drive.
+Cheapest DC fast charging along a drive, and around a point.
 
 It is one stdlib Python file with no API keys. It picks the charging stops,
 prices them at the hour you arrive, and answers whether a membership is worth
 buying for that particular trip.
+
+United States only: the price feed is US stations, and a place outside it fails
+with a message instead of guessing.
 
 ## For agents
 
@@ -28,7 +31,9 @@ same stops, so it searches subsets and reports the single best.
 
 The rest:
 
-- `near` / `rank`: stations near a point, or within `--max-off` of a route.
+- `near`: stations near a point, no route needed. Works from a city, an address
+  or a `lat,lon` pair.
+- `rank`: stations within `--max-off` of a route.
 - `worth`: membership break-even in kWh per month and miles per month.
 - `compare`: several corridors between the same endpoints.
 - `speed`: which cruising speed is cheapest all-in, drive time included.
@@ -40,6 +45,8 @@ The rest:
 python3 ev_route.py fetch --states ALL
 python3 ev_route.py plan --from "Cincinnati, OH" --to "Atlanta, GA"
 python3 ev_route.py trip --from "Cincinnati, OH" --to "Atlanta, GA" --member tesla,ea
+python3 ev_route.py near --at "Chicago, IL" --radius 5 --hour 9
+python3 ev_route.py near --at "39.1075,-84.3952" --radius 5
 python3 ev_route.py plan --from "A" --to "B" --json
 ```
 

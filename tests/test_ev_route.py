@@ -1176,5 +1176,35 @@ class TestRestrictedAccess(Base):
             self.assertEqual(E.access_of(st), "open", h)
 
 
+class TestGeocodeCountryGuard(Base):
+    """A non-US place must fail loudly, not resolve to a same-named US town."""
+
+    def test_non_us_place_exits(self):
+        saved = E.http_json
+
+        def fake(url, **kw):
+            return [{"lat": "43.65", "lon": "-79.38", "display_name": "Toronto, Ontario, Canada",
+                     "address": {"country_code": "ca", "country": "Canada"}}]
+
+        E.http_json = fake
+        try:
+            with self.assertRaises(SystemExit) as cm:
+                E.geocode("Toronto, ON", cache={})
+        finally:
+            E.http_json = saved
+        self.assertIn("United States", str(cm.exception))
+
+    def test_us_place_still_resolves(self):
+        saved = E.http_json
+        E.http_json = lambda url, **kw: [
+            {"lat": "41.88", "lon": "-87.63", "address": {"country_code": "us", "country": "USA"}}
+        ]
+        try:
+            got = E.geocode("Chicago, IL", cache={})
+        finally:
+            E.http_json = saved
+        self.assertEqual(got, [41.88, -87.63])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
