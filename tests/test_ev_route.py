@@ -795,6 +795,43 @@ class TestCli(Base):
         # hhmm used to raise on a bare hour
         self.assertEqual(E.hhmm("7"), 420)
 
+class TestReviewFixes(Base):
+    """Regressions from the publish review pass."""
+
+    def test_dealer_abbreviations(self):
+        # dealers abbreviate the brand in the station name
+        self.assertTrue(E.is_dealer({"name": "KERRY HYUN FLOR DC 2"}))
+        self.assertTrue(E.is_dealer({"name": "M-B HUDSON MBOC FAST CHG"}))
+        self.assertTrue(E.is_dealer({"name": "CHICO VW DC WALLBOX 1"}))
+
+    def test_dealer_hosted_supercharger_is_not_a_dealer(self):
+        # facility_type CAR_DEALER on a Tesla Supercharger is the host, not the operator
+        st = {"name": "EV Auto - Tesla Supercharger (EV Auto)", "network": "Tesla",
+              "facility_type": "CAR_DEALER", "max_kw": 325}
+        self.assertFalse(E.is_dealer(st))
+
+    def test_chargepoint_membership_does_not_claim_a_rate_discount(self):
+        # the account halves the session fee; it must not add a "member rate" note
+        st = {"network": "ChargePoint", "price_per_kwh": 0.40, "session_fee": 0.99}
+        rate, _track, notes = E.effective_rate(st, 720, {"chargepoint"})
+        self.assertEqual(rate, 0.40)
+        self.assertFalse(any("member rate" in n for n in notes))
+
+    def test_range_mi_calibrates_consumption(self):
+        # --range-mi is a calibration knob: a shorter stated range means a
+        # bigger pack-per-mile, so the same trip needs a bigger charge.
+        st = station(name="Mid", network="Tesla", price_per_kwh=0.40, max_kw=250)
+        E._route_ctx = corridor([(150.0, st)], total_mi=300.0)
+        base = E.solve_plan("A", "B", soc=90, cache={})
+        short = E.solve_plan("A", "B", soc=90, range_mi=250.0, cache={})
+        self.assertTrue(base["feasible"])
+        self.assertTrue(short["feasible"])
+        self.assertGreater(short["kwh_added"], base["kwh_added"])
+
+    def test_evgo_plans_have_no_session_key(self):
+        for k in ("evgo", "evgoplusmax"):
+            self.assertNotIn("session", E.MEMBERSHIPS[k])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

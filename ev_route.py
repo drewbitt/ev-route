@@ -147,7 +147,8 @@ def ambient_temp_c(lat, lon, when=None):
 
 
 # Membership overlays. `pct` is the discount on the public rate; `fee` is the
-# monthly subscription; `session` is the per-session fee waived by the plan.
+# monthly subscription; `session_fee` is the per-session fee an account pays
+# instead of the guest fee (ChargePoint only).
 MEMBERSHIPS = {
     "tesla": {
         "label": "Tesla Supercharging Membership",
@@ -164,14 +165,12 @@ MEMBERSHIPS = {
         "label": "EVgo Plus",
         "fee": 6.99,
         "pct": 0.15,
-        "session": 0.99,
         "note": "up to 15% off, no session fee",
     },
     "evgoplusmax": {
         "label": "EVgo PlusMax",
         "fee": 12.99,
         "pct": 0.30,
-        "session": 0.99,
         "note": "up to 30% off, no session fee",
     },
     "walmart": {
@@ -202,11 +201,21 @@ MEMBERSHIPS = {
 
 
 def http_json(url, data=None, headers=None, timeout=30):
+    """GET (or POST) JSON. A network failure exits with the host and reason
+    instead of a traceback - agents parse the message, not a stack."""
     h = dict(UA)
     if headers:
         h.update(headers)
     req = urllib.request.Request(url, data=data, headers=h)
-    return json.loads(urllib.request.urlopen(req, timeout=timeout).read())
+    host = urllib.parse.urlsplit(url).netloc
+    try:
+        raw = urllib.request.urlopen(req, timeout=timeout).read()
+    except Exception as e:  # URLError, HTTPError, timeout
+        raise SystemExit("request to %s failed: %s" % (host, e)) from e
+    try:
+        return json.loads(raw)
+    except ValueError as e:
+        raise SystemExit("%s returned non-JSON (%d bytes)" % (host, len(raw))) from e
 
 
 # ------------------------------------------------------------------ cache ----
@@ -481,7 +490,7 @@ def afdc_dc_sites(states):
             continue
         conn = []
         for t in s.get("ev_connector_types") or []:
-            if t in ("J1772COMBO", "J1772COMBO"):
+            if t == "J1772COMBO":
                 conn.append("CCS")
             elif t == "TESLA":
                 conn.append("NACS")
@@ -490,6 +499,7 @@ def afdc_dc_sites(states):
             elif t == "J1772":
                 conn.append("J1772")
         net = (s.get("ev_network") or "").upper()
+        p, off_p = afdc_price(s.get("ev_pricing"))
         out.append(
             {
                 "network": _afdc_network(net),
@@ -512,16 +522,12 @@ def afdc_dc_sites(states):
                 "open_date": None,
                 "last_confirmed": s.get("date_last_confirmed"),
                 "pricing_text": s.get("ev_pricing"),
-                "price_per_kwh": afdc_price(s.get("ev_pricing"))[0],
-                "off_peak_price": afdc_price(s.get("ev_pricing"))[1],
+                "price_per_kwh": p,
+                "off_peak_price": off_p,
                 "member_price": None,
-                "price_note": (
-                    "AFDC registry price"
-                    if afdc_price(s.get("ev_pricing"))[0]
-                    else "AFDC registry - no price"
-                ),
+                "price_note": "AFDC registry price" if p else "AFDC registry - no price",
                 "price_source": "afdc",
-                "time_of_day": _afdc_tod(afdc_price(s.get("ev_pricing"))),
+                "time_of_day": _afdc_tod((p, off_p)),
             }
         )
     return out
@@ -789,9 +795,6 @@ def effective_rate(st, minute, memberships):
     if net == "walmart" and "walmart" in memberships:
         rate *= 1 - MEMBERSHIPS["walmart"]["pct"]
         notes.append("Walmart+ 10% off (app start)")
-    if net == "chargepoint" and "chargepoint" in memberships:
-        rate *= 1 - MEMBERSHIPS["chargepoint"]["pct"]
-        notes.append("ChargePoint member rate (free account)")
     return round(rate, 4), track, notes
 
 
@@ -843,11 +846,13 @@ def fmt_row(r):
     )
 
 
+# full brand names plus the abbreviations dealers use in station names
+# ("KERRY HYUN FLOR", "M-B HUDSON MBOC" for Mercedes-Benz).
 _BRANDS = re.compile(
-    r"\b(ford|hyundai|chevrolet|chevy|nissan|toyota|honda|kia|dodge|"
+    r"\b(ford|hyundai|hyun|chevrolet|chevy|nissan|toyota|honda|kia|dodge|"
     r"chrysler|jeep|buick|gmc|cadillac|lexus|acura|subaru|mazda|"
-    r"volkswagen|bmw|porsche|infiniti|mitsubishi|mitsubishi|volvo|"
-    r"jaguar|genesis|audi)\b",
+    r"volkswagen|bmw|porsche|infiniti|mitsubishi|volvo|"
+    r"jaguar|genesis|audi|mercedes|mboc|vw)\b",
     re.I,
 )
 _NETBRAND = (
@@ -927,6 +932,11 @@ def is_dealer(st):
     customer-use, or a car-brand name on a site that is not a charging network.
     Brand-name matching is word-bounded and network-gated - a naive substring
     match flags 2,800 sites including IONNA-at-Wawa and Target."""
+    # a Tesla Supercharger that happens to sit on a dealer lot is still a
+    # Tesla site (325 kW, Tesla uptime) - the dealer is the host, not the
+    # operator, so it is not a dealer charger
+    if st.get("network") == "Tesla" and "supercharger" in (st.get("name") or "").lower():
+        return False
     if st.get("facility_type") == "CAR_DEALER":
         return True
     h = (st.get("hours") or "").lower()
@@ -994,6 +1004,8 @@ def cmd_near(args):
             continue
         if st.get("max_kw") is not None and st["max_kw"] < args.min_kw:
             continue
+        if is_dealer(st) and not args.include_dealers:
+            continue
         d = hav(pt, (st["lat"], st["lon"]))
         if d > args.radius:
             continue
@@ -1056,7 +1068,9 @@ def route_rows(args):
         cum.append(cum[-1] + hav((geom[i - 1][1], geom[i - 1][0]), (geom[i][1], geom[i][0])))
     memberships = set(x.strip().lower() for x in (args.member or "").split(",") if x.strip())
     dep = hhmm(args.depart)
-    cands, cum = corridor_candidates(geom, args.max_off, args.min_kw, args.include_tesla_only)
+    cands, cum = corridor_candidates(
+        geom, args.max_off, args.min_kw, args.include_tesla_only, args.include_dealers
+    )
     rows = []
     for mark, off, st in cands:
         # arrival time: depart + miles at --speed
@@ -1171,7 +1185,7 @@ def solve_plan(
     arrive_pct=15.0,
     max_soc=80.0,
     usable=R2["usable_kwh"],
-    range_mi=R2["range_mi"],
+    range_mi=None,
     avg_kw=110.0,
     highway_factor=1.0,
     vot=25.0,
@@ -1207,6 +1221,15 @@ def solve_plan(
     t_factor = temperature_factor(t_c)
 
     k100 = kwh_per_100mi(speed, highway_factor) * t_factor
+    # --range-mi calibrates the speed curve: the curve's consumption at the
+    # EPA-combined reference speed is rescaled so that a full pack covers the
+    # stated range. Default R2 numbers come out within 0.2% of the curve, so
+    # this only bites when someone passes a different vehicle.
+    if range_mi:
+        ref_k100 = kwh_per_100mi(48.0)
+        implied = usable / float(range_mi) * 100.0
+        if ref_k100 > 0:
+            k100 *= implied / ref_k100
     # k100 is kWh per 100 mi, so % of pack per mile is k100/usable
     pct_per_mile = k100 / usable
 
@@ -1396,7 +1419,13 @@ def solve_plan(
         cmin = charge_minutes(real_soc, target, usable, kw, avg_kw)
         ecost = billed * node["rate"]
         detour = 2.0 * node["off"] * R2["billed_kwh_per_100mi"] / 100.0 * node["rate"]
-        c = ecost + detour + session_fee_of(node["st"], memberships) + (cmin + stop_overhead) * vot / 60.0
+        c = (
+            ecost
+            + detour
+            + session_fee_of(node["st"], memberships)
+            + (cmin + stop_overhead) * vot / 60.0
+            + site_penalty(node["st"])
+        )
         path[ci] = (pi, psoc, ni, round(target), action, c, cmin, kwh, ecost)
         real_soc = target
         real_prev_mile = node["mile"]
@@ -1836,7 +1865,10 @@ def cmd_trip(args):
             % (top["label"], top["net"], top["cost"], base_cost)
         )
         print("the others overlap - they discount the same stops, so only one pays")
-        print("subscribe for one month, cancel after - the fee is monthly, not per trip")
+        if top["fee"] > 0:
+            print("subscribe for one month, cancel after - the fee is monthly, not per trip")
+        else:
+            print("free to open - no subscription, so it pays from the first session")
     else:
         print("\nno membership pays for itself on this trip - charge at the cheapest stops as-is")
     if args.show_plan:
@@ -1882,8 +1914,6 @@ def cmd_worth(args):
         if want_net:
             # Tesla/RAN: the plan discounts the whole bill, so use the
             # public-vs-member pair straight off the station (or the tracks)
-            if st.get("network") != ("Tesla" if want_net == "tesla" else st.get("network")):
-                continue
             if want_net == "tesla" and st.get("network") != "Tesla":
                 continue
             if want_net == "rivian" and "Rivian" not in (st.get("network") or ""):
@@ -1943,6 +1973,17 @@ def cmd_worth(args):
         return
     print("%s: $%.2f/mo | near %s (%.0f mi) | hour %s" % (m["label"], fee, args.at, args.radius, args.hour))
     if not rows:
+        if plan == "chargepoint":
+            print(
+                "ChargePoint's account is free and its benefit is the session fee "
+                "($0.49 for account holders vs $0.99 for guests), not a per-kWh "
+                "discount - there is no kWh break-even to compute. Use `plan` or "
+                "`trip` with --member chargepoint to see the saving."
+            )
+            return
+        if not pct and not want_net:
+            print("%s has no per-kWh discount to break even on" % m["label"])
+            return
         print(
             "no %s stations within %.0f mi - nothing to compute a break-even from" % (m["label"], args.radius)
         )
@@ -2242,7 +2283,7 @@ def main():
     p.add_argument("--arrive-pct", type=float, default=15)
     p.add_argument("--max-soc", type=float, default=80)
     p.add_argument("--usable", type=float, default=R2["usable_kwh"])
-    p.add_argument("--range-mi", type=float, default=R2["range_mi"])
+    p.add_argument("--range-mi", type=float, default=None, help="calibrate consumption to this range (default: the speed curve)")
     p.add_argument("--avg-kw", type=float, default=110)
     p.add_argument("--min-stop-kwh", type=float, default=5, help="drop stops smaller than this (bucket-floor artifacts)")
     p.add_argument("--vot", type=float, default=25, help="value of time, $/hour, used to weigh charge time against cost")
@@ -2283,7 +2324,7 @@ def main():
     p.add_argument("--arrive-pct", type=float, default=15)
     p.add_argument("--max-soc", type=float, default=80)
     p.add_argument("--usable", type=float, default=R2["usable_kwh"])
-    p.add_argument("--range-mi", type=float, default=R2["range_mi"])
+    p.add_argument("--range-mi", type=float, default=None, help="calibrate consumption to this range (default: the speed curve)")
     p.add_argument("--avg-kw", type=float, default=110)
     p.add_argument("--vot", type=float, default=25)
     p.add_argument("--stop-overhead", type=float, default=4, help="fixed minutes per stop")
@@ -2312,7 +2353,7 @@ def main():
     p.add_argument("--arrive-pct", type=float, default=15)
     p.add_argument("--max-soc", type=float, default=80)
     p.add_argument("--usable", type=float, default=R2["usable_kwh"])
-    p.add_argument("--range-mi", type=float, default=R2["range_mi"])
+    p.add_argument("--range-mi", type=float, default=None, help="calibrate consumption to this range (default: the speed curve)")
     p.add_argument("--avg-kw", type=float, default=110)
     p.add_argument("--vot", type=float, default=25)
     p.add_argument("--stop-overhead", type=float, default=4)
@@ -2342,7 +2383,7 @@ def main():
     p.add_argument("--arrive-pct", type=float, default=15)
     p.add_argument("--max-soc", type=float, default=80)
     p.add_argument("--usable", type=float, default=R2["usable_kwh"])
-    p.add_argument("--range-mi", type=float, default=R2["range_mi"])
+    p.add_argument("--range-mi", type=float, default=None, help="calibrate consumption to this range (default: the speed curve)")
     p.add_argument("--avg-kw", type=float, default=110)
     p.add_argument("--vot", type=float, default=25)
     p.add_argument("--stop-overhead", type=float, default=4)
