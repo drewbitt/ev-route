@@ -53,7 +53,25 @@ import urllib.request
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 OVERRIDES_PATH = os.path.join(BASE_DIR, "ev_overrides.json")
-CACHE_DIR = os.environ.get("EV_ROUTE_CACHE") or os.path.join(BASE_DIR, ".cache")
+
+
+def _default_cache_dir():
+    """$EV_ROUTE_CACHE, else .cache/ beside the script in a source checkout.
+
+    A wheel (uvx / pip) ships no data files and unpacks to an ephemeral
+    archive, so the cache goes to the XDG cache dir there. `ev_overrides.json`
+    beside the script is the tell: only a checkout has it.
+    """
+    env = os.environ.get("EV_ROUTE_CACHE")
+    if env:
+        return env
+    if os.path.exists(OVERRIDES_PATH) and os.access(BASE_DIR, os.W_OK):
+        return os.path.join(BASE_DIR, ".cache")
+    xdg = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(xdg, "ev-route")
+
+
+CACHE_DIR = _default_cache_dir()
 FEED_PATH = os.path.join(CACHE_DIR, "feed.json")
 GEO_CACHE = os.path.join(CACHE_DIR, "geocode.json")
 FEED_BASE = "https://mjyousse.github.io/ev-price-feed"
@@ -457,8 +475,13 @@ def project_many(geom, cum, pts, cell=0.05):
 
 
 def load_overrides():
-    with open(OVERRIDES_PATH) as f:
-        return json.load(f)
+    """Overrides beside the script, else an empty set when installed as a
+    package (a wheel has no data files)."""
+    try:
+        with open(OVERRIDES_PATH) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {"stations": {}}
 
 
 def nrel_key():

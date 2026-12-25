@@ -1206,5 +1206,50 @@ class TestGeocodeCountryGuard(Base):
         self.assertEqual(got, [41.88, -87.63])
 
 
+class TestInstalledPackageFallbacks(Base):
+    """uvx / pip installs have no data files and a read-only BASE_DIR."""
+
+    def test_missing_overrides_is_empty_not_a_crash(self):
+        saved = E.OVERRIDES_PATH
+        E.OVERRIDES_PATH = "/nonexistent/ev_overrides.json"
+        try:
+            got = E.load_overrides()
+        finally:
+            E.OVERRIDES_PATH = saved
+        self.assertEqual(got, {"stations": {}})
+
+    def test_cache_dir_falls_back_when_base_is_readonly(self):
+        import os
+        import tempfile
+
+        saved_env = os.environ.pop("EV_ROUTE_CACHE", None)
+        saved_base = E.BASE_DIR
+        try:
+            with tempfile.TemporaryDirectory() as ro:
+                os.chmod(ro, 0o500)
+                E.BASE_DIR = ro
+                got = E._default_cache_dir()
+                os.chmod(ro, 0o700)
+        finally:
+            E.BASE_DIR = saved_base
+            if saved_env is not None:
+                os.environ["EV_ROUTE_CACHE"] = saved_env
+        self.assertNotEqual(got, os.path.join(ro, ".cache"))
+        self.assertTrue(got.endswith("ev-route"))
+
+    def test_env_cache_dir_wins(self):
+        import os
+
+        saved = os.environ.get("EV_ROUTE_CACHE")
+        os.environ["EV_ROUTE_CACHE"] = "/tmp/ev-route-test"
+        try:
+            self.assertEqual(E._default_cache_dir(), "/tmp/ev-route-test")
+        finally:
+            if saved is None:
+                os.environ.pop("EV_ROUTE_CACHE", None)
+            else:
+                os.environ["EV_ROUTE_CACHE"] = saved
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,16 +1,25 @@
 [project]
 name = "ev-route"
 version = "0.1.0"
-description = "Cheapest DC fast charging along a drive, Rivian R2-shaped"
+description = "Cheapest DC fast charging along a drive"
 requires-python = ">=3.12"
 dependencies = []          # stdlib only, by design
 
+[project.scripts]
+ev-route = "ev_route:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+only-include = ["ev_route.py"]
 
 [dependency-groups]
 dev = ["ruff>=0.17", "pytest>=9"]
 
 [tool.uv]
-package = false          # a script, not an installable package
+package = true           # uvx --from . ev-route works via the script entry
 
 [tool.ruff]
 line-length = 110
